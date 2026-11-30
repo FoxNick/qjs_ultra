@@ -64,11 +64,20 @@ int qjs_ext_install_all(JSContext *ctx)
     JSRuntime *rt = JS_GetRuntime(ctx);
 
     /* 初始化 wasm3 环境（用于 WebAssembly 模块加载），
-     * 销毁由 JS_FreeRuntime → qjs_ext_free 统一处理 */
-    IM3Environment env = m3_NewEnvironment();
-    if (!env)
-        return 0;
-    qjs_ext_set_data(rt, env);
+     * 销毁由 JS_FreeRuntime → qjs_ext_free 统一处理。
+     *
+     * P0 泄露修复：本函数在每个 JS_NewContext 时都会被调用（父子 realm /
+     * isolate 模式下同一 runtime 会创建多个 context）。wasm3 环境是
+     * 【runtime 级】资源，若每次新建都会覆盖 rt->ext_data 并泄漏旧的 env。
+     * 因此先检查已有 env：存在则复用，确保一个 runtime 只有一个 env，
+     * 由 JS_FreeRuntime → qjs_ext_free 统一释放。 */
+    IM3Environment env = (IM3Environment)qjs_ext_get_data(rt);
+    if (!env) {
+        env = m3_NewEnvironment();
+        if (!env)
+            return 0;
+        qjs_ext_set_data(rt, env);
+    }
     JSValue global_obj = JS_GetGlobalObject(ctx);
     qjs_buffer_init(ctx, "Buffer");
     qjs_zlib_install_global(ctx, global_obj);

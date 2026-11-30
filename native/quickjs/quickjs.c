@@ -250,6 +250,11 @@ typedef enum OPCodeEnum OPCodeEnum;
 #define JS_MALLOC_BLOCK_SIZE_COUNT 31
 #define JS_MALLOC_MIN_SMALL_SIZE 16
 #define JS_MALLOC_MAX_SMALL_SIZE 512
+/* Security fix (item 3): refuse oversized allocation requests.  A size
+   close to SIZE_MAX (e.g. a negative length cast to unsigned) used to wrap
+   in the block-header/alignment arithmetic and the memory-limit check,
+   returning a tiny block. */
+#define JS_MALLOC_MAX_SIZE (SIZE_MAX / 4)
 #if defined(__SANITIZE_ADDRESS__)
 /* use the host malloc() for all allocations */
 #define JS_MALLOC_LARGE_BLOCKS_ONLY 1
@@ -1590,6 +1595,8 @@ static void *__js_malloc(JSMallocContext *s, size_t size)
     if (unlikely(size == 0)) {
         JSMallocBlockHeader *b = get_zero_size_block(s);
         return b->user_data;
+    } else if (unlikely(size > JS_MALLOC_MAX_SIZE)) {
+        return NULL;
     } else {
         total_size = ((size + JS_MALLOC_ALIGN - 1) & ~(JS_MALLOC_ALIGN - 1)) +
             sizeof(JSMallocBlockHeader);
@@ -1678,6 +1685,8 @@ static void *__js_realloc(JSMallocContext *s, void *ptr, size_t size)
         return __js_malloc(s, size);
     } else if (size == 0) {
         __js_free(s, ptr);
+        return NULL;
+    } else if (unlikely(size > JS_MALLOC_MAX_SIZE)) {
         return NULL;
     }
     b = container_of(ptr, JSMallocBlockHeader, user_data);
@@ -2181,13 +2190,16 @@ static size_t js_def_malloc_usable_size(const void *ptr)
     return malloc_size(ptr);
 #elif defined(_WIN32)
     return _msize((void *)ptr);
-#elif defined(__EMSCRIPTEN__)
+/* Security/build fix (item 3): bionic (Android) refuses
+   malloc_usable_size() under _FORTIFY_SOURCE=3, and NetBSD's libc has no
+   such function at all.  Count 0 bytes of slack on those platforms
+   instead of calling a missing/forbidden function. */
+#elif defined(__EMSCRIPTEN__) || defined(__ANDROID__)
     return 0;
-#elif defined(__linux__) || defined(__GLIBC__)
+#elif defined(__linux__) || defined(__GLIBC__) || defined(__FreeBSD__)
     return malloc_usable_size((void *)ptr);
 #else
-    /* change this to `return 0;` if compilation fails */
-    return malloc_usable_size((void *)ptr);
+    return 0;
 #endif
 }
 
@@ -2713,7 +2725,11 @@ JSContext *JS_NewContext(JSRuntime *rt)
         JS_AddIntrinsicMapSet(ctx) ||
         JS_AddIntrinsicTypedArrays(ctx) ||
         JS_AddIntrinsicPromise(ctx) ||
-        JS_AddIntrinsicWeakRef(ctx)) {
+        JS_AddIntrinsicWeakRef(ctx)
+#ifdef CONFIG_TEMPORAL_INTL
+        || JS_AddIntrinsicTemporal(ctx) < 0 || JS_AddIntrinsicIntl(ctx) < 0
+#endif
+        ) {
         JS_FreeContext(ctx);
         return NULL;
     }
@@ -4322,6 +4338,35 @@ JSValue js_sub_string_val(JSContext *ctx, JSValueConst val, int start, int end)
     return js_sub_string(ctx, JS_VALUE_GET_STRING(val), start, end);
 }
 
+/* --- Minimal default-locale support for Intl/Temporal ---
+ * Ported from the browser engine patch set (item 4: Intl/Temporal/bcgen).
+ * Only the locale accessor Intl actually needs is provided here; the
+ * browser realm hooks (item 2) are deliberately NOT ported.  The embedding
+ * application can install a hook to follow the UI language, otherwise the
+ * engine falls back to "en-US". */
+#ifdef CONFIG_TEMPORAL_INTL
+static const char *js_default_locale_fallback = "en-US";
+static JSDefaultLocaleHook *js_default_locale_hook = NULL;
+static void *js_default_locale_hook_opaque = NULL;
+
+void JS_SetDefaultLocaleHook(JSRuntime *rt, JSDefaultLocaleHook *hook, void *opaque)
+{
+    js_default_locale_hook = hook;
+    js_default_locale_hook_opaque = opaque;
+}
+
+const char *JS_GetDefaultLocale(JSRuntime *rt)
+{
+    const char *loc;
+    if (js_default_locale_hook) {
+        loc = js_default_locale_hook(js_default_locale_hook_opaque);
+        if (loc && loc[0])
+            return loc;
+    }
+    return js_default_locale_fallback;
+}
+#endif
+
 static int string_buffer_write8(StringBuffer *s, const uint8_t *p, int len)
 {
     int i;
@@ -5271,6 +5316,10 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh)
 {
     return (JSShapeProperty *)((uint32_t *)(sh + 1) + sh->prop_hash_mask + 1);
 }
+
+/* qjs_ultra VM 加速层：property inline cache（可插拔，见 native/accel/）。
+   放在此处是因为它需要 get_shape_prop / JSShapeProperty / JS_PROP_TMASK。 */
+#include "../accel/qjs_vm_accel.inc"
 
 static int init_shape_hash(JSRuntime *rt)
 {
@@ -19625,12 +19674,17 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 obj = sp[-1];                                           \
                 if (likely(JS_VALUE_GET_TAG(obj) == JS_TAG_OBJECT)) {   \
                     p = JS_VALUE_GET_OBJ(obj);                          \
+                    /* VM accel: 先试索引提示 IC（自有数据属性快速路径） */ \
+                    if (qjs_ic_get_value(ctx, p, atom, &val))           \
+                        goto name ## _have_val;                         \
                     for(;;) {                                           \
                         prs = find_own_property(&pr, p, atom);          \
                         if (prs) {                                      \
                             /* found */                                 \
                             if (unlikely(prs->flags & JS_PROP_TMASK))   \
                                     goto name ## _slow_path;            \
+                            /* VM accel: 记录索引提示 */                 \
+                            qjs_ic_fill(p, atom, prs);                  \
                             val = JS_DupValue(ctx, pr->u.value);        \
                             break;                                      \
                         }                                               \
@@ -19654,6 +19708,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                     if (unlikely(JS_IsException(val)))                  \
                         goto exception;                                 \
                 }                                                       \
+            name ## _have_val:                                          \
                 if (keep) {                                             \
                     *sp++ = val;                                        \
                 } else {                                                \
@@ -22656,6 +22711,10 @@ typedef struct JSParseState {
     BOOL allow_html_comments;
     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
     GetLineColCache get_line_col_cache;
+    /* Security fix (item 3): a function with more than 65535 block scopes
+       used 16-bit operands that wrapped and resolved against the wrong
+       scope.  Once reported, abort parsing instead of continuing. */
+    BOOL too_many_scopes;
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -23357,6 +23416,8 @@ static __exception int next_token(JSParseState *s)
     if (js_check_stack_overflow(s->ctx->rt, 0)) {
         return js_parse_error(s, "stack overflow");
     }
+    if (unlikely(s->too_many_scopes))
+        return -1;
 
     free_token(s, &s->token);
 
@@ -24628,7 +24689,10 @@ static int push_scope(JSParseState *s) {
     if (s->cur_func) {
         JSFunctionDef *fd = s->cur_func;
         int scope = fd->scope_count;
-        /* XXX: should check for scope overflow */
+        if (scope >= 65535 && !s->too_many_scopes) {
+            js_parse_error(s, "too many scopes (only 65534 allowed)");
+            s->too_many_scopes = TRUE;
+        }
         if ((fd->scope_count + 1) > fd->scope_size) {
             int new_size;
             size_t slack;
@@ -42654,6 +42718,9 @@ static int JS_CopySubArray(JSContext *ctx,
     }
 
     for (i = 0; i < count; ) {
+    /* Security fix (item 3): poll watchdog in generic loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         if (dir < 0) {
             from = from_pos + count - i - 1;
             to = to_pos + count - i - 1;
@@ -43629,6 +43696,9 @@ static JSValue js_array_concat(JSContext *ctx, JSValueConst this_val,
                 goto exception;
             }
             for (k = 0; k < len; k++, n++) {
+            /* Security fix (item 3): poll watchdog in generic array loop. */
+            if (js_poll_interrupts(ctx))
+                goto exception;
                 res = JS_TryGetPropertyInt64(ctx, e, k, &val);
                 if (res < 0)
                     goto exception;
@@ -43736,6 +43806,9 @@ static JSValue js_array_every(JSContext *ctx, JSValueConst this_val,
     n = 0;
 
     for(k = 0; k < len; k++) {
+    /* Security fix (item 3): poll watchdog in generic array loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         if (special & special_TA) {
             val = JS_GetPropertyInt64(ctx, obj, k);
             if (JS_IsException(val))
@@ -43859,6 +43932,9 @@ static JSValue js_array_reduce(JSContext *ctx, JSValueConst this_val,
         acc = JS_DupValue(ctx, argv[1]);
     } else {
         for(;;) {
+        /* Security fix (item 3): poll watchdog in generic loop. */
+        if (js_poll_interrupts(ctx))
+            goto exception;
             if (k >= len) {
                 JS_ThrowTypeError(ctx, "empty array");
                 goto exception;
@@ -43880,6 +43956,9 @@ static JSValue js_array_reduce(JSContext *ctx, JSValueConst this_val,
         }
     }
     for (; k < len; k++) {
+    /* Security fix (item 3): poll watchdog in generic array loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         k1 = (special & special_reduceRight) ? len - k - 1 : k;
         if (special & special_TA) {
             val = JS_GetPropertyInt64(ctx, obj, k1);
@@ -43943,6 +44022,9 @@ static JSValue js_array_fill(JSContext *ctx, JSValueConst this_val,
 
     /* XXX: should special case fast arrays */
     while (start < end) {
+    /* Security fix (item 3): poll watchdog in generic array loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         if (JS_SetPropertyInt64(ctx, obj, start,
                                 JS_DupValue(ctx, argv[0])) < 0)
             goto exception;
@@ -43985,6 +44067,10 @@ static JSValue js_array_includes(JSContext *ctx, JSValueConst this_val,
             }
         }
         for (; n < len; n++) {
+            /* Security fix (item 3): a sparse array-like with a huge
+               length used to spin past the script watchdog. */
+            if (js_poll_interrupts(ctx))
+                goto exception;
             val = JS_GetPropertyInt64(ctx, obj, n);
             if (JS_IsException(val))
                 goto exception;
@@ -44034,6 +44120,9 @@ static JSValue js_array_indexOf(JSContext *ctx, JSValueConst this_val,
             }
         }
         for (; n < len; n++) {
+        /* Security fix (item 3): poll watchdog in generic array loop. */
+        if (js_poll_interrupts(ctx))
+            goto exception;
             int present = JS_TryGetPropertyInt64(ctx, obj, n, &val);
             if (present < 0)
                 goto exception;
@@ -44076,6 +44165,9 @@ static JSValue js_array_lastIndexOf(JSContext *ctx, JSValueConst this_val,
         }
         /* XXX: should special case fast arrays */
         for (; n >= 0; n--) {
+        /* Security fix (item 3): poll watchdog in generic loop. */
+        if (js_poll_interrupts(ctx))
+            goto exception;
             present = JS_TryGetPropertyInt64(ctx, obj, n, &val);
             if (present < 0)
                 goto exception;
@@ -44402,6 +44494,9 @@ static JSValue js_array_reverse(JSContext *ctx, JSValueConst this_val,
     }
 
     for (l = 0, h = len - 1; l < h; l++, h--) {
+    /* Security fix (item 3): poll watchdog in generic array loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         l_present = JS_TryGetPropertyInt64(ctx, obj, l, &lval);
         if (l_present < 0)
             goto exception;
@@ -44532,6 +44627,9 @@ static JSValue js_array_slice(JSContext *ctx, JSValueConst this_val,
 
         n = 0;
         for (k = start; k < final; k++, n++) {
+        /* Security fix (item 3): poll watchdog in generic array loop. */
+        if (js_poll_interrupts(ctx))
+            goto exception;
             kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
             if (kPresent < 0)
                 goto exception;
@@ -44640,6 +44738,9 @@ static JSValue js_array_splice(JSContext *ctx, JSValueConst this_val,
         
         n = 0;
         for (k = start; k < final; k++, n++) {
+        /* Security fix (item 3): poll watchdog in generic array loop. */
+        if (js_poll_interrupts(ctx))
+            goto exception;
             kPresent = JS_TryGetPropertyInt64(ctx, obj, k, &val);
             if (kPresent < 0)
                 goto exception;
@@ -44809,6 +44910,9 @@ static int64_t JS_FlattenIntoArray(JSContext *ctx, JSValueConst target,
     }
 
     for (sourceIndex = 0; sourceIndex < sourceLen; sourceIndex++) {
+    /* Security fix (item 3): poll watchdog in generic loop. */
+    if (js_poll_interrupts(ctx))
+        return -1;
         present = JS_TryGetPropertyInt64(ctx, source, sourceIndex, &element);
         if (present < 0)
             return -1;
@@ -44996,6 +45100,9 @@ static JSValue js_array_sort(JSContext *ctx, JSValueConst this_val,
 
     /* XXX: should special case fast arrays */
     for (i = 0; i < len; i++) {
+    /* Security fix (item 3): poll watchdog in generic loop. */
+    if (js_poll_interrupts(ctx))
+        goto exception;
         if (pos >= array_size) {
             size_t new_size, slack;
             ValueSlot *new_array;

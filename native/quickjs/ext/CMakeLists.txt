@@ -46,6 +46,45 @@ set(QJS_CORE_SRC
 )
 
 # ============================================================================
+# 1b. Intl / Temporal（补丁项 4：国际化与时区 API）
+#     来自 nordstjernen 引擎更新补丁；仅依赖最小 locale 适配 hook，
+#     不引入 browser hooks（补丁项 2 明确排除）。
+# ============================================================================
+option(QJS_ENABLE_INTL_TEMPORAL "编译 Intl/Temporal 国际化与时区 API" ON)
+set(QJS_INTL_TEMPORAL_SRC
+    ../intl/intl.c
+    ../intl/locale.c
+    ../intl/locale-data.c
+    ../intl/numberformat.c
+    ../intl/collator.c
+    ../intl/datetimeformat.c
+    ../intl/pluralrules.c
+    ../intl/listformat.c
+    ../intl/relativetimeformat.c
+    ../intl/displaynames.c
+    ../intl/segmenter.c
+    ../intl/durationformat.c
+    ../temporal/temporal.c
+    ../temporal/instant.c
+    ../temporal/duration.c
+    ../temporal/plaintime.c
+    ../temporal/now.c
+    ../temporal/plaindate.c
+    ../temporal/plaindatetime.c
+    ../temporal/plainyearmonth.c
+    ../temporal/plainmonthday.c
+    ../temporal/zoneddatetime.c
+    ../temporal/calendar.c
+    ../temporal/timezone.c
+    ../temporal/tzdata_generated.c
+)
+if(QJS_ENABLE_INTL_TEMPORAL)
+    add_compile_definitions(CONFIG_TEMPORAL_INTL=1)
+else()
+    set(QJS_INTL_TEMPORAL_SRC)
+endif()
+
+# ============================================================================
 # 2. 扩展模块源码（ext/modules/，已剥离 JNI 文件）
 # ============================================================================
 file(GLOB EXT_MODULES_SRC
@@ -130,6 +169,7 @@ file(GLOB ZLIB_SRC
 # ============================================================================
 add_library(qjs_engine STATIC
     ${QJS_CORE_SRC}
+    ${QJS_INTL_TEMPORAL_SRC}
     ${EXT_MODULES_SRC}
     ${EXT_ENTRY_SRC}
     ${WASM3_SRC}

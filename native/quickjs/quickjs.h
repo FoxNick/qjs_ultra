@@ -426,6 +426,13 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx);
 #ifdef CONFIG_TEMPORAL_INTL
 int JS_AddIntrinsicTemporal(JSContext *ctx);
 int JS_AddIntrinsicIntl(JSContext *ctx);
+/* Locale used by Intl when a script names none.  The embedding
+   application may override this with JS_SetDefaultLocaleHook(); the
+   minimal engine default is "en-US".  This is the only locale-related
+   hook Intl/Temporal need; none of the browser realm hooks are used. */
+const char *JS_GetDefaultLocale(JSRuntime *rt);
+typedef const char *JSDefaultLocaleHook(void *opaque);
+void JS_SetDefaultLocaleHook(JSRuntime *rt, JSDefaultLocaleHook *hook, void *opaque);
 #endif
 
 /* ---- 项目自定义 intrinsic 函数 (backport from 2025 project) ---- */
@@ -1283,6 +1290,18 @@ JSValue JS_NewUint8Array(JSContext *ctx, uint8_t *buf, size_t len,
                          JSFreeArrayBufferDataFunc *free_func, void *opaque,
                          JS_BOOL is_shared);
 JSValue JS_NewUint8ArrayCopy(JSContext *ctx, const uint8_t *buf, size_t len);
+
+/* ---- qjs_ultra VM 加速层（可插拔 property IC）----
+ * 运行时开关与统计；编译期 -DQJS_VM_ACCEL=0 可完全关闭（回到原引擎路径）。 */
+typedef struct QJSAccelStats {
+    uint64_t ic_hits;
+    uint64_t ic_misses;
+    uint64_t ic_disabled;
+} QJSAccelStats;
+void qjs_accel_set_enabled(int enabled);
+int  qjs_accel_is_enabled(void);
+void qjs_accel_ic_flush(void);
+void qjs_accel_get_stats(QJSAccelStats *out);
 
 #undef js_unlikely
 #undef js_force_inline

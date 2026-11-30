@@ -56,7 +56,7 @@ typedef enum {
     REOP_COUNT,
 } REOPCodeEnum;
 
-#define CAPTURE_COUNT_MAX 255
+#define CAPTURE_COUNT_MAX 65535
 #define REGISTER_COUNT_MAX 255
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
@@ -110,10 +110,10 @@ static const REOpCode reopcode_info[REOP_COUNT] = {
 
 #define RE_HEADER_FLAGS          0
 #define RE_HEADER_CAPTURE_COUNT  2
-#define RE_HEADER_REGISTER_COUNT 3
-#define RE_HEADER_BYTECODE_LEN   4
+#define RE_HEADER_REGISTER_COUNT 4
+#define RE_HEADER_BYTECODE_LEN   6
 
-#define RE_HEADER_LEN 8
+#define RE_HEADER_LEN 10
 
 static inline int is_digit(int c) {
     return c >= '0' && c <= '9';
@@ -233,7 +233,7 @@ static int re_string_find2(REStringList *s, int len, const uint32_t *buf,
         h = h0 >> (32 - s->hash_bits);
         for(p = s->hash_table[h]; p != NULL; p = p->next) {
             if (p->hash == h0 && p->len == len &&
-                !memcmp(p->buf, buf, len * sizeof(buf[0]))) {
+                (len == 0 || !memcmp(p->buf, buf, len * sizeof(buf[0])))) {
                 return 1;
             }
         }
@@ -276,7 +276,8 @@ static int re_string_find2(REStringList *s, int len, const uint32_t *buf,
     s->n_strings++;
     p->hash = h0;
     p->len = len;
-    memcpy(p->buf, buf, sizeof(buf[0]) * len);
+    if (len != 0)
+        memcpy(p->buf, buf, sizeof(buf[0]) * len);
     return 1;
 }
 
@@ -472,12 +473,12 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
     bc_len = get_u32(buf + RE_HEADER_BYTECODE_LEN);
     assert(bc_len + RE_HEADER_LEN <= buf_len);
     printf("flags: 0x%x capture_count=%d reg_count=%d\n",
-           re_flags, buf[RE_HEADER_CAPTURE_COUNT], buf[RE_HEADER_REGISTER_COUNT]);
+           re_flags, lre_get_capture_count(buf), buf[RE_HEADER_REGISTER_COUNT]);
     if (re_flags & LRE_FLAG_NAMED_GROUPS) {
         const char *p;
         p = (char *)buf + RE_HEADER_LEN + bc_len;
         printf("named groups: ");
-        for(i = 1; i < buf[RE_HEADER_CAPTURE_COUNT]; i++) {
+        for(i = 1; i < lre_get_capture_count(buf); i++) {
             if (i != 1)
                 printf(",");
             printf("<%s>", p);
@@ -550,7 +551,7 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
             break;
         case REOP_save_start:
         case REOP_save_end:
-            printf(" %u", buf[pos + 1]);
+            printf(" %u", get_u16(buf + pos + 1));
             break;
         case REOP_back_reference:
         case REOP_back_reference_i:
@@ -558,17 +559,17 @@ static __maybe_unused void lre_dump_bytecode(const uint8_t *buf,
         case REOP_backward_back_reference_i:
             {
                 int n, i;
-                n = buf[pos + 1];
-                len += n;
+                n = get_u16(buf + pos + 1);
+                len += n * 2;
                 for(i = 0; i < n; i++) {
                     if (i != 0)
                         printf(",");
-                    printf(" %u", buf[pos + 2 + i]);
+                    printf(" %u", get_u16(buf + pos + 3 + i * 2));
                 }
             }
             break;
         case REOP_save_reset:
-            printf(" %u %u", buf[pos + 1], buf[pos + 2]);
+            printf(" %u %u", get_u16(buf + pos + 1), get_u16(buf + pos + 3));
             break;
         case REOP_set_i32:
             val = buf[pos + 1];
@@ -1611,8 +1612,8 @@ static BOOL re_need_check_adv_and_capture_init(BOOL *pneed_capture_init,
         case REOP_back_reference_i:
         case REOP_backward_back_reference:
         case REOP_backward_back_reference_i:
-            val = bc_buf[pos + 1];
-            len += val;
+            val = get_u16(bc_buf + pos + 1);
+            len += val * 2;
             need_capture_init = TRUE;
             break;
         default:
@@ -1706,7 +1707,7 @@ static int re_parse_captures(REParseState *s, int *phas_named_captures,
                         if (re_parse_group_name(name, sizeof(name), &p) == 0) {
                             if (!strcmp(name, capture_name)) {
                                 if (emit_group_index)
-                                    dbuf_putc(&s->byte_code, capture_index);
+                                    dbuf_put_u16(&s->byte_code, capture_index);
                                 n++;
                             }
                         }
@@ -1773,7 +1774,7 @@ static int find_group_name(REParseState *s, const char *name, BOOL emit_group_in
         len = strlen(p);
         if (len == name_len && memcmp(name, p, name_len) == 0) {
             if (emit_group_index)
-                dbuf_putc(&s->byte_code, capture_index);
+                dbuf_put_u16(&s->byte_code, capture_index);
             n++;
         }
         p += len + LRE_GROUP_NAME_TRAILER_LEN;
@@ -2012,16 +2013,16 @@ static int re_parse_term(REParseState *s, BOOL is_backward_dir)
             last_atom_start = s->byte_code.size;
             last_capture_count = s->capture_count;
             capture_index = s->capture_count++;
-            re_emit_op_u8(s, REOP_save_start + is_backward_dir,
-                          capture_index);
+            re_emit_op_u16(s, REOP_save_start + is_backward_dir,
+                           capture_index);
 
             s->buf_ptr = p;
             if (re_parse_disjunction(s, is_backward_dir))
                 return -1;
             p = s->buf_ptr;
 
-            re_emit_op_u8(s, REOP_save_start + 1 - is_backward_dir,
-                          capture_index);
+            re_emit_op_u16(s, REOP_save_start + 1 - is_backward_dir,
+                           capture_index);
 
             if (re_parse_expect(s, &p, ')'))
                 return -1;
@@ -2080,7 +2081,7 @@ static int re_parse_term(REParseState *s, BOOL is_backward_dir)
                 last_capture_count = s->capture_count;
                 
                 /* emit back references to all the captures indexes matching the group name */
-                re_emit_op_u8(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, n);
+                re_emit_op_u16(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, n);
                 if (is_forward) {
                     re_parse_captures(s, &dummy_res, s->u.tmp_buf, TRUE);
                 } else {
@@ -2137,8 +2138,8 @@ static int re_parse_term(REParseState *s, BOOL is_backward_dir)
                 last_atom_start = s->byte_code.size;
                 last_capture_count = s->capture_count;
                 
-                re_emit_op_u8(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, 1);
-                dbuf_putc(&s->byte_code, c);
+                re_emit_op_u16(s, REOP_back_reference + 2 * is_backward_dir + s->ignore_case, 1);
+                dbuf_put_u16(&s->byte_code, c);
             }
             break;
         default:
@@ -2274,12 +2275,12 @@ static int re_parse_term(REParseState *s, BOOL is_backward_dir)
                    need to reset once the captures in case the atom
                    does not match. */
                 if (need_capture_init && last_capture_count != s->capture_count) {
-                    if (dbuf_insert(&s->byte_code, last_atom_start, 3))
+                    if (dbuf_insert(&s->byte_code, last_atom_start, 5))
                         goto out_of_memory;
                     int pos = last_atom_start;
-                    s->byte_code.buf[pos++] = REOP_save_reset;
-                    s->byte_code.buf[pos++] = last_capture_count;
-                    s->byte_code.buf[pos++] = s->capture_count - 1;
+                    s->byte_code.buf[pos] = REOP_save_reset;
+                    put_u16(s->byte_code.buf + pos + 1, last_capture_count);
+                    put_u16(s->byte_code.buf + pos + 3, s->capture_count - 1);
                 }
 
                 len = s->byte_code.size - last_atom_start;
@@ -2287,11 +2288,14 @@ static int re_parse_term(REParseState *s, BOOL is_backward_dir)
                     /* need to reset the capture in case the atom is
                        not executed */
                     if (!need_capture_init && last_capture_count != s->capture_count) {
-                        if (dbuf_insert(&s->byte_code, last_atom_start, 3))
+                        if (dbuf_insert(&s->byte_code, last_atom_start, 5))
                             goto out_of_memory;
-                        s->byte_code.buf[last_atom_start++] = REOP_save_reset;
-                        s->byte_code.buf[last_atom_start++] = last_capture_count;
-                        s->byte_code.buf[last_atom_start++] = s->capture_count - 1;
+                        s->byte_code.buf[last_atom_start] = REOP_save_reset;
+                        put_u16(s->byte_code.buf + last_atom_start + 1,
+                                last_capture_count);
+                        put_u16(s->byte_code.buf + last_atom_start + 3,
+                                s->capture_count - 1);
+                        last_atom_start += 5;
                     }
                     if (quant_max == 0) {
                         s->byte_code.size = last_atom_start;
@@ -2495,8 +2499,8 @@ static int compute_register_count(uint8_t *bc_buf, int bc_buf_len)
         case REOP_back_reference_i:
         case REOP_backward_back_reference:
         case REOP_backward_back_reference_i:
-            val = bc_buf[pos + 1];
-            len += val;
+            val = get_u16(bc_buf + pos + 1);
+            len += val * 2;
             break;
         }
         pos += len;
@@ -2547,8 +2551,9 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
     dbuf_init2(&s->group_names, opaque, lre_realloc);
 
     dbuf_put_u16(&s->byte_code, re_flags); /* first element is the flags */
-    dbuf_putc(&s->byte_code, 0); /* second element is the number of captures */
+    dbuf_put_u16(&s->byte_code, 0); /* second element is the number of captures */
     dbuf_putc(&s->byte_code, 0); /* stack size */
+    dbuf_putc(&s->byte_code, 0);
     dbuf_put_u32(&s->byte_code, 0); /* bytecode length */
 
     if (!is_sticky) {
@@ -2560,7 +2565,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         re_emit_op(s, REOP_any);
         re_emit_op_u32(s, REOP_goto, -(5 + 1 + 5));
     }
-    re_emit_op_u8(s, REOP_save_start, 0);
+    re_emit_op_u16(s, REOP_save_start, 0);
 
     if (re_parse_disjunction(s, FALSE)) {
     error:
@@ -2571,7 +2576,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         return NULL;
     }
 
-    re_emit_op_u8(s, REOP_save_end, 0);
+    re_emit_op_u16(s, REOP_save_end, 0);
 
     re_emit_op(s, REOP_match);
 
@@ -2591,7 +2596,7 @@ uint8_t *lre_compile(int *plen, char *error_msg, int error_msg_size,
         goto error;
     }
 
-    s->byte_code.buf[RE_HEADER_CAPTURE_COUNT] = s->capture_count;
+    put_u16(s->byte_code.buf + RE_HEADER_CAPTURE_COUNT, s->capture_count);
     s->byte_code.buf[RE_HEADER_REGISTER_COUNT] = register_count;
     put_u32(s->byte_code.buf + RE_HEADER_BYTECODE_LEN,
             s->byte_code.size - RE_HEADER_LEN);
@@ -3030,7 +3035,8 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
             break;
         case REOP_save_start:
         case REOP_save_end:
-            val = *pc++;
+            val = get_u16(pc);
+            pc += 2;
             assert(val < s->capture_count);
             idx = 2 * val + opcode - REOP_save_start;
             SAVE_CAPTURE(idx, (uint8_t *)cptr);
@@ -3038,9 +3044,9 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
         case REOP_save_reset:
             {
                 uint32_t val2;
-                val = pc[0];
-                val2 = pc[1];
-                pc += 2;
+                val = get_u16(pc);
+                val2 = get_u16(pc + 2);
+                pc += 4;
                 assert(val2 < s->capture_count);
                 CHECK_STACK_SPACE(2 * (val2 - val + 1));
                 while (val <= val2) {
@@ -3179,12 +3185,13 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
                 uint32_t c1, c2;
                 int i, n;
 
-                n = *pc++;
+                n = get_u16(pc);
+                pc += 2;
                 pc1 = pc;
-                pc += n;
+                pc += n * 2;
 
                 for(i = 0; i < n; i++) {
-                    val = pc1[i];
+                    val = get_u16(pc1 + i * 2);
                     if (val >= s->capture_count)
                         goto no_match;
                     cptr1_start = capture[2 * val];
@@ -3323,6 +3330,388 @@ static intptr_t lre_exec_backtrack(REExecContext *s, uint8_t **capture,
 /* Return 1 if match, 0 if not match or < 0 if error (see LRE_RET_x). cindex is the
    starting position of the match and must be such as 0 <= cindex <=
    clen. */
+typedef enum {
+    RE_PREFILTER_NONE,
+    RE_PREFILTER_ANCHORED,
+    RE_PREFILTER_CHAR,
+    RE_PREFILTER_BITMAP,
+} REPrefilterKind;
+
+typedef struct {
+    REPrefilterKind kind;
+    uint32_t c;
+    uint32_t map[8];
+    BOOL wide;
+    int single;
+} REPrefilter;
+
+static BOOL re_prefilter_test(const REPrefilter *pf, uint32_t c)
+{
+    if (c >= 0x100)
+        return pf->wide;
+    return (pf->map[c >> 5] >> (c & 31)) & 1;
+}
+
+static void re_prefilter_add(REPrefilter *pf, uint32_t c)
+{
+    pf->map[c >> 5] |= (uint32_t)1 << (c & 31);
+}
+
+static BOOL re_range_contains(const uint8_t *pc, int n, BOOL wide, uint32_t c)
+{
+    int i;
+    for(i = 0; i < n; i++) {
+        uint32_t low, high;
+        if (wide) {
+            low = get_u32(pc + i * 8);
+            high = get_u32(pc + i * 8 + 4);
+        } else {
+            low = get_u16(pc + i * 4);
+            high = get_u16(pc + i * 4 + 2);
+        }
+        if (c < low)
+            return FALSE;
+        if (c <= high)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static uint32_t re_prefilter_canonicalize(uint32_t c, BOOL is_unicode)
+{
+    if (c < 0x80) {
+        if (is_unicode) {
+            if (c >= 'A' && c <= 'Z')
+                c = c - 'A' + 'a';
+        } else {
+            if (c >= 'a' && c <= 'z')
+                c = c - 'a' + 'A';
+        }
+        return c;
+    }
+    return lre_canonicalize(c, is_unicode);
+}
+
+static void re_prefilter_add_folded(REPrefilter *pf, uint32_t c,
+                                    BOOL is_unicode)
+{
+    uint32_t i;
+
+    if (c < 0x80) {
+        if (re_prefilter_canonicalize(c, is_unicode) == c)
+            re_prefilter_add(pf, c);
+        if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z' &&
+            re_prefilter_canonicalize(c ^ 0x20, is_unicode) == c)
+            re_prefilter_add(pf, c ^ 0x20);
+        return;
+    }
+    for(i = 0x80; i < 0x100; i++) {
+        if (lre_canonicalize(i, is_unicode) == c)
+            re_prefilter_add(pf, i);
+    }
+}
+
+static void re_prefilter_from_range(REPrefilter *pf, const uint8_t *pc,
+                                    int n, BOOL wide, BOOL ignore_case,
+                                    BOOL is_unicode)
+{
+    uint32_t c, last_high;
+    int i;
+
+    if (ignore_case) {
+        for(c = 0; c < 0x100; c++) {
+            if (re_range_contains(pc, n, wide,
+                                  re_prefilter_canonicalize(c, is_unicode)))
+                re_prefilter_add(pf, c);
+        }
+    } else {
+        for(i = 0; i < n; i++) {
+            uint32_t low, high;
+            if (wide) {
+                low = get_u32(pc + i * 8);
+                high = get_u32(pc + i * 8 + 4);
+            } else {
+                low = get_u16(pc + i * 4);
+                high = get_u16(pc + i * 4 + 2);
+            }
+            if (low >= 0x100)
+                break;
+            if (high > 0xff)
+                high = 0xff;
+            for(c = low; c <= high; c++)
+                re_prefilter_add(pf, c);
+        }
+    }
+    last_high = wide ? get_u32(pc + (n - 1) * 8 + 4) : get_u16(pc + (n - 1) * 4 + 2);
+    pf->wide = ignore_case || last_high >= 0x100;
+    pf->kind = RE_PREFILTER_BITMAP;
+}
+
+/* Summarize what a match must start with, so the search can skip positions
+   that cannot begin one instead of running the matcher at every index. */
+static BOOL re_prefilter_collect(REPrefilter *pf, const uint8_t *pc,
+                                 BOOL is_unicode, int *budget)
+{
+    for(;;) {
+        int opcode;
+        if (--*budget < 0)
+            return FALSE;
+        opcode = *pc++;
+        switch(opcode) {
+        case REOP_save_start:
+        case REOP_save_end:
+            pc += 2;
+            break;
+        case REOP_set_char_pos:
+            pc += 1;
+            break;
+        case REOP_save_reset:
+            pc += 4;
+            break;
+        case REOP_set_i32:
+            pc += 5;
+            break;
+        case REOP_goto:
+            pc += 4 + (int)get_u32(pc);
+            break;
+        case REOP_split_goto_first:
+        case REOP_split_next_first:
+            {
+                const uint8_t *alt = pc + 4 + (int)get_u32(pc);
+                if (!re_prefilter_collect(pf, pc + 4, is_unicode, budget))
+                    return FALSE;
+                pc = alt;
+            }
+            break;
+        case REOP_char:
+        case REOP_char32:
+            {
+                uint32_t c = opcode == REOP_char ? get_u16(pc) : get_u32(pc);
+                if (c < 0x100)
+                    re_prefilter_add(pf, c);
+                else
+                    pf->wide = TRUE;
+            }
+            return TRUE;
+        case REOP_char_i:
+        case REOP_char32_i:
+            {
+                uint32_t c = opcode == REOP_char_i ? get_u16(pc) : get_u32(pc);
+                uint32_t i;
+                for(i = 0; i < 0x100; i++) {
+                    if (lre_canonicalize(i, is_unicode) == c)
+                        re_prefilter_add(pf, i);
+                }
+                pf->wide = TRUE;
+            }
+            return TRUE;
+        case REOP_range:
+        case REOP_range_i:
+        case REOP_range32:
+        case REOP_range32_i:
+            {
+                BOOL wide = opcode == REOP_range32 || opcode == REOP_range32_i;
+                BOOL ignore_case = opcode == REOP_range_i ||
+                                   opcode == REOP_range32_i;
+                int n = get_u16(pc), i;
+                REPrefilter range;
+                if (n < 1)
+                    return FALSE;
+                memset(&range, 0, sizeof(range));
+                re_prefilter_from_range(&range, pc + 2, n, wide, ignore_case,
+                                        is_unicode);
+                for(i = 0; i < 8; i++)
+                    pf->map[i] |= range.map[i];
+                pf->wide |= range.wide;
+            }
+            return TRUE;
+        default:
+            return FALSE;
+        }
+    }
+}
+
+static void re_prefilter_union(REPrefilter *pf, const uint8_t *pc,
+                               BOOL is_unicode)
+{
+    int budget = 256, i, count = 0;
+    if (!re_prefilter_collect(pf, pc, is_unicode, &budget)) {
+        memset(pf, 0, sizeof(*pf));
+        return;
+    }
+    pf->kind = RE_PREFILTER_BITMAP;
+    pf->single = -1;
+    for(i = 0; i < 0x100; i++) {
+        if (re_prefilter_test(pf, i)) {
+            count++;
+            pf->single = i;
+        }
+    }
+    if (count != 1)
+        pf->single = -1;
+}
+
+static void re_prefilter_init(REPrefilter *pf, const uint8_t *pc,
+                              BOOL is_unicode)
+{
+    memset(pf, 0, sizeof(*pf));
+    pf->single = -1;
+    for(;;) {
+        int opcode = *pc++;
+        switch(opcode) {
+        case REOP_save_start:
+        case REOP_save_end:
+            pc += 2;
+            break;
+        case REOP_set_char_pos:
+            pc += 1;
+            break;
+        case REOP_save_reset:
+            pc += 4;
+            break;
+        case REOP_set_i32:
+            pc += 5;
+            break;
+        case REOP_line_start:
+            pf->kind = RE_PREFILTER_ANCHORED;
+            return;
+        case REOP_line_start_m:
+            /* multiline '^': keep scanning to collect the leading character
+             * set so exec can memchr/mask to candidate positions. The actual
+             * line-start proof (prev char is a line terminator) is still done
+             * by REOP_line_start_m in lre_exec, so semantics are unchanged. */
+            break;
+        case REOP_char:
+        case REOP_char32:
+            pf->c = opcode == REOP_char ? get_u16(pc) : get_u32(pc);
+            pf->kind = RE_PREFILTER_CHAR;
+            return;
+        case REOP_char_i:
+        case REOP_char32_i:
+            {
+                uint32_t c = opcode == REOP_char_i ? get_u16(pc) : get_u32(pc);
+                if (c >= 0x100)
+                    return;
+                re_prefilter_add_folded(pf, c, is_unicode);
+                pf->wide = TRUE;
+                pf->kind = RE_PREFILTER_BITMAP;
+            }
+            return;
+        case REOP_range:
+        case REOP_range_i:
+        case REOP_range32:
+        case REOP_range32_i:
+            {
+                BOOL wide = opcode == REOP_range32 || opcode == REOP_range32_i;
+                BOOL ignore_case = opcode == REOP_range_i ||
+                                   opcode == REOP_range32_i;
+                int n = get_u16(pc);
+                if (n >= 1)
+                    re_prefilter_from_range(pf, pc + 2, n, wide, ignore_case,
+                                            is_unicode);
+            }
+            return;
+        case REOP_split_goto_first:
+        case REOP_split_next_first:
+            re_prefilter_union(pf, pc - 1, is_unicode);
+            return;
+        default:
+            return;
+        }
+    }
+}
+
+static BOOL re_inside_pair(const uint16_t *p, const uint8_t *cbuf,
+                           int cbuf_type)
+{
+    return cbuf_type == 2 && (const uint8_t *)p > cbuf &&
+           is_lo_surrogate(*p) && is_hi_surrogate(p[-1]);
+}
+
+static const uint8_t *re_prefilter_skip(const REPrefilter *pf,
+                                        const uint8_t *cptr,
+                                        const uint8_t *cbuf,
+                                        const uint8_t *cbuf_end, int cbuf_type)
+{
+    if (cbuf_type == 0) {
+        if (pf->kind == RE_PREFILTER_CHAR) {
+            if (pf->c >= 0x100)
+                return NULL;
+            return memchr(cptr, (int)pf->c, cbuf_end - cptr);
+        }
+        if (pf->single >= 0)
+            return memchr(cptr, pf->single, cbuf_end - cptr);
+        for(; cptr < cbuf_end; cptr++) {
+            if (re_prefilter_test(pf, *cptr))
+                return cptr;
+        }
+        return NULL;
+    } else {
+        const uint16_t *p = (const uint16_t *)cptr;
+        const uint16_t *end = (const uint16_t *)cbuf_end;
+        if (pf->kind == RE_PREFILTER_CHAR) {
+            uint32_t want = pf->c;
+            if (want > 0xffff) {
+                if (cbuf_type != 2)
+                    return NULL;
+                want = get_hi_surrogate(pf->c);
+            }
+            for(; p < end; p++) {
+                if (*p == want && !re_inside_pair(p, cbuf, cbuf_type))
+                    return (const uint8_t *)p;
+            }
+            return NULL;
+        }
+        for(; p < end; p++) {
+            if (re_prefilter_test(pf, *p) && !re_inside_pair(p, cbuf, cbuf_type))
+                return (const uint8_t *)p;
+        }
+        return NULL;
+    }
+}
+
+/* The search loop the '.*?' bytecode prologue would otherwise run one
+   character at a time, with the positions that cannot start a match skipped
+   in C rather than by re-entering the matcher. */
+static intptr_t re_exec_search(REExecContext *s, uint8_t **capture,
+                               const uint8_t *pc, const uint8_t *cptr,
+                               const REPrefilter *pf)
+{
+    const uint8_t *cbuf_end = s->cbuf_end;
+    int cbuf_type = s->cbuf_type;
+    intptr_t ret;
+
+    for(;;) {
+        if (pf->kind == RE_PREFILTER_ANCHORED) {
+            if (cptr != s->cbuf)
+                return 0;
+        } else {
+            cptr = re_prefilter_skip(pf, cptr, s->cbuf, cbuf_end, cbuf_type);
+            if (!cptr)
+                return 0;
+        }
+        memset(capture, 0, sizeof(*capture) * s->capture_count * 2);
+        ret = lre_exec_backtrack(s, capture, pc, cptr);
+        if (ret != 0)
+            return ret;
+        if (pf->kind == RE_PREFILTER_ANCHORED || cptr >= cbuf_end)
+            return 0;
+        if (lre_poll_timeout(s))
+            return LRE_RET_TIMEOUT;
+        if (cbuf_type == 0) {
+            cptr++;
+        } else {
+            const uint16_t *p = (const uint16_t *)cptr;
+            const uint16_t *end = (const uint16_t *)cbuf_end;
+            uint32_t c = *p++;
+            if (is_hi_surrogate(c) && cbuf_type == 2 &&
+                p < end && is_lo_surrogate(*p))
+                p++;
+            cptr = (const uint8_t *)p;
+        }
+    }
+}
+
 int lre_exec(uint8_t **capture,
              const uint8_t *bc_buf, const uint8_t *cbuf, int cindex, int clen,
              int cbuf_type, void *opaque)
@@ -3333,7 +3722,7 @@ int lre_exec(uint8_t **capture,
 
     re_flags = lre_get_flags(bc_buf);
     s->is_unicode = (re_flags & (LRE_FLAG_UNICODE | LRE_FLAG_UNICODE_SETS)) != 0;
-    s->capture_count = bc_buf[RE_HEADER_CAPTURE_COUNT];
+    s->capture_count = lre_get_capture_count(bc_buf);
     s->cbuf = cbuf;
     s->cbuf_end = cbuf + (clen << cbuf_type);
     s->cbuf_type = cbuf_type;
@@ -3356,7 +3745,20 @@ int lre_exec(uint8_t **capture,
         }
     }
 
-    ret = lre_exec_backtrack(s, capture, bc_buf + RE_HEADER_LEN, cptr);
+    {
+        const uint8_t *pc = bc_buf + RE_HEADER_LEN;
+        REPrefilter pf;
+
+        pf.kind = RE_PREFILTER_NONE;
+        if (!(re_flags & LRE_FLAG_STICKY) &&
+            pc[0] == REOP_split_goto_first && get_u32(pc + 1) == 1 + 5 &&
+            pc[5] == REOP_any && pc[6] == REOP_goto)
+            re_prefilter_init(&pf, pc + 11, s->is_unicode);
+        if (pf.kind != RE_PREFILTER_NONE)
+            ret = re_exec_search(s, capture, pc + 11, cptr, &pf);
+        else
+            ret = lre_exec_backtrack(s, capture, pc, cptr);
+    }
 
     if (s->stack_buf != s->static_stack_buf)
         lre_realloc(s->opaque, s->stack_buf, 0);
@@ -3365,13 +3767,13 @@ int lre_exec(uint8_t **capture,
 
 int lre_get_alloc_count(const uint8_t *bc_buf)
 {
-    return bc_buf[RE_HEADER_CAPTURE_COUNT] * 2 +
+    return lre_get_capture_count(bc_buf) * 2 +
         bc_buf[RE_HEADER_REGISTER_COUNT];
 }
 
 int lre_get_capture_count(const uint8_t *bc_buf)
 {
-    return bc_buf[RE_HEADER_CAPTURE_COUNT];
+    return get_u16(bc_buf + RE_HEADER_CAPTURE_COUNT);
 }
 
 int lre_get_flags(const uint8_t *bc_buf)

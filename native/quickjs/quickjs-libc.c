@@ -48,11 +48,16 @@
 #include <sys/wait.h>
 #include <poll.h>
 
-#if defined(__FreeBSD__)
+/* Build fix (item 3): NetBSD, OpenBSD and DragonFly declare environ and
+   sighandler_t the same way as FreeBSD; without these the BSD builds fail
+   with "'environ' undeclared" / "unknown type name 'sighandler_t'". */
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
 extern char **environ;
 #endif
 
-#if defined(__APPLE__) || defined(__FreeBSD__)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
 typedef sig_t sighandler_t;
 #endif
 
