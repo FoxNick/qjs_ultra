@@ -12,7 +12,7 @@ echo "== [1/10] 编译 wrapper + 适配源码 + android stub =="
 javac -nowarn -cp "$DEPS" -d build/classes \
   $(find "$QJF/wrapper-android/src/main/java" -name '*.java') \
   $(find tests/android-stub -name '*.java') \
-  tests/TestProviders.java tests/TestBackend.java tests/SpiderAdaptSuite.java tests/SpiderAdaptLeak.java tests/SpiderConcurrentSuite.java tests/HttpConfigSuite.java tests/RealHttpPerfSuite.java tests/RealSourceSuite.java tests/RealSourceProbe.java tests/JsErrorSuite.java tests/JsErrorProbe.java tests/JsCrashProbe.java tests/HardeningSuite.java tests/HardeningStress.java tests/JSHandleSuite.java tests/JSHandleStress.java tests/JSInjectRefSuite.java tests/SpiderRestoreSuite.java tests/BindingHostSuite.java tests/AppSeamlessSuite.java tests/ProxyServletSuite.java tests/NanoProxySuite.java tests/HttpMethodSuite.java
+  tests/TestProviders.java tests/TestBackend.java tests/SpiderAdaptSuite.java tests/SpiderAdaptLeak.java tests/SpiderConcurrentSuite.java tests/HttpConfigSuite.java tests/RealHttpPerfSuite.java tests/RealSourceSuite.java tests/RealSourceProbe.java tests/JsErrorSuite.java tests/JsErrorProbe.java tests/JsCrashProbe.java tests/HardeningSuite.java tests/HardeningStress.java tests/JSHandleSuite.java tests/JSHandleStress.java tests/JSInjectRefSuite.java tests/SpiderRestoreSuite.java tests/BindingHostSuite.java tests/AppSeamlessSuite.java tests/ProxyServletSuite.java tests/NanoProxySuite.java tests/HttpMethodSuite.java tests/JSMethodSignatureSuite.java tests/JsInterfaceProxySuite.java tests/SafeClassRegistrySuite.java tests/AsyncDeadlineSuite.java tests/AsyncLifecycleSuite.java tests/AsyncOrchestrationSuite.java tests/ApiConsistencySuite.java
 
 echo "== [2/10] 功能套件（21 项）=="
 LD_LIBRARY_PATH=lib java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" SpiderAdaptSuite
@@ -56,6 +56,20 @@ LD_LIBRARY_PATH=lib timeout 180 java -Dspider.adapt="$PWD" -cp "$DEPS:build/clas
 echo "== [9e/10] app 无缝衔接（原版结构+真实后端发包，8 项）=="
 LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AppSeamlessSuite
 
+echo "== [9f/10] 方案2 @JSMethod 多态签名消歧（13 项）=="
+LD_LIBRARY_PATH=lib timeout 120 java -cp "$DEPS:build/classes" JSMethodSignatureSuite
+echo "== [9g/10] 方案1 Java 接口←JS 实现代理（21 项）=="
+LD_LIBRARY_PATH=lib timeout 120 java -cp "$DEPS:build/classes" JsInterfaceProxySuite
+echo "== [9h/10] 方案3 黑名单受限 importClass（44 项）=="
+LD_LIBRARY_PATH=lib timeout 120 java -cp "$DEPS:build/classes" SafeClassRegistrySuite
+echo "== [9i/10] C 层 deadline 泵送加固（12 项 / 死循环可中断）=="
+LD_LIBRARY_PATH=lib timeout 120 java -cp "$DEPS:build/classes" AsyncDeadlineSuite
+echo "== [9j/10] 异步生命周期加固（13 项 / once 门控+优雅关闭）=="
+LD_LIBRARY_PATH=lib timeout 120 java -cp "$DEPS:build/classes" AsyncLifecycleSuite
+echo "== [9k/10] 异步编排正确性（37 项 / undefined 快速返回+token 隔离+eval死循环中断）=="
+LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AsyncOrchestrationSuite
+echo "== [9l/10] 数据直通与 API 一致性（16 项 / 词法边界+类型错误上下文+共享调度池）=="
+LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
 echo "== [10/10] 压力测试（SpiderAdapt 500 + 综合加固 300 + 句柄 API 200 轮，RSS 权威判据）=="
 LD_LIBRARY_PATH=lib java -Xmx256m -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" SpiderAdaptLeak 500
 LD_LIBRARY_PATH=lib java -Xmx256m -cp "$DEPS:build/classes" HardeningStress 300
@@ -104,6 +118,21 @@ if [ "$MODE" = "asan" ]; then
   echo "--- ASAN 句柄式 JS 对象 API ---"
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
     LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JSHandleSuite
+  echo "--- ASAN 方案1/2/3 增强 ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JSMethodSignatureSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JsInterfaceProxySuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" SafeClassRegistrySuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" AsyncDeadlineSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" AsyncLifecycleSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AsyncOrchestrationSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
   echo "--- ASAN 句柄 API 压力（RSS 判据关闭）---"
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
     LD_LIBRARY_PATH=build-asan java -Xmx256m -Dspider.leak.asan=true -cp "$DEPS:build/classes" JSHandleStress 80
@@ -139,6 +168,28 @@ if [ "$MODE" = "asan" ]; then
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
     LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
     LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JSHandleSuite
+  echo "--- LSan 方案1/2/3 增强 ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JSMethodSignatureSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" JsInterfaceProxySuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" SafeClassRegistrySuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" AsyncDeadlineSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -cp "$DEPS:build/classes" AsyncLifecycleSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AsyncOrchestrationSuite
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
   echo "--- LSan 真实 HTTP 性能（okhttp3 后端）---"
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
     LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \

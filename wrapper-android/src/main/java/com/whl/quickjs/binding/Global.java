@@ -24,9 +24,12 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.GZIPInputStream;
 
 /**
@@ -40,6 +43,18 @@ import java.util.zip.GZIPInputStream;
  * 所有函数由 {@code SharedBindingInstaller} 安装到父 context 并自动重放到子 context。
  */
 public class Global {
+
+    /**
+     * 共享延迟调度池（#109 打磨③）：旧实现每次 setTimeout 都 new Timer(daemon)，
+     * 高频源（轮询/重试）会创建成百上千 Timer 线程。改为类级单一 ScheduledExecutorService，
+     * 少量线程服务所有 Global 实例；池线程为 daemon，不阻塞 JVM 退出。
+     */
+    private static final AtomicInteger TIMEOUT_SEQ = new AtomicInteger();
+    private static final ScheduledExecutorService TIMEOUT_POOL = Executors.newScheduledThreadPool(2, r -> {
+        Thread t = new Thread(r, "qjs-timeout-" + TIMEOUT_SEQ.incrementAndGet());
+        t.setDaemon(true);
+        return t;
+    });
 
     private QuickJSIsolate iso;
     private final Parser parser = new Parser();
@@ -123,10 +138,10 @@ public class Global {
         try { held = func.dup(); }
         catch (Throwable t) { return; }
         final long ms = delay == null ? 0L : Math.max(0L, delay.longValue());
-        final Timer timer = new Timer("qjs-timeout", true);
-        timer.schedule(new TimerTask() {
-            @Override public void run() {
-                timer.cancel();
+        // #109 打磨③：用共享 ScheduledExecutorService 替代每次 new Timer，
+        // 杜绝高频 setTimeout 造成的 Timer 线程爆炸。调度任务的异常隔离与原 TimerTask 一致。
+        try {
+            TIMEOUT_POOL.schedule(() -> {
                 boolean accepted = scheduler != null && Boolean.TRUE.equals(scheduler.apply(() -> {
                     try {
                         if (!held.isClosed() && held.typeOf() == JSRef.TYPE_FUNCTION) {
@@ -134,14 +149,17 @@ public class Global {
                             if (ret != null) ret.close();
                         }
                     } catch (Throwable ignore) {
-                        // JS 回调自身异常由引擎错误链路记录，不因 Timer 线程崩溃。
+                        // JS 回调自身异常由引擎错误链路记录，不因调度线程崩溃。
                     } finally {
                         held.close();
                     }
                 }));
                 if (!accepted) held.close(); // 引擎关闭/拒绝：立即释放副本，避免泄露。
-            }
-        }, ms);
+            }, ms, TimeUnit.MILLISECONDS);
+        } catch (Throwable reject) {
+            // 池关闭（正常不会，daemon 常驻）：立即释放副本，避免泄露。
+            held.close();
+        }
     }
 
     /**

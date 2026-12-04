@@ -209,6 +209,55 @@ Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativePumpUntilIdle(
     JNI_CATCH_RET(0)
 }
 
+/* deadline 驱动的批量泵送（异步事务超时加固）。
+   在【单次 JNI 调用】内以 budgetMs（相对毫秒，Java nanoTime 与 CLOCK_MONOTONIC 基准不同，
+   故只传相对值）约束整个泵送循环：C 层换算成单调绝对 deadline，每次 pumpJobs 内部
+   prepareExecution 据剩余预算重置 interrupt handler 的 deadline。于是某个 job 内含
+   死循环时，handler 会在预算耗尽处中断 JS_ExecutePendingJob，本次 JNI 不再无限挂起——
+   从根本上堵住「Java 侧 deadline 检查在 JNI 返回之后、来不及生效」的竞态。
+
+   返回总 job 数（>=0），队列空提前退出。
+   参数 timedOutOut(boolean[1])：[0]=true 表示因预算耗尽/外部中断而提前退出（非 JS 错误），
+   调用方应据此判定事务超时并结束轮询；真正的 JS 错误仍经 Java 异常回传。 */
+JNIEXPORT jint JNICALL
+Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativePumpUntilIdleBudget(
+        JNIEnv *env, jobject thiz, jlong isolateHandle, jlong contextHandle,
+        jint maxTicks, jint maxJobsPerTick, jlong budgetMs, jbooleanArray timedOutOut) {
+    JNI_TRY_RET(0)
+    auto iso = IsolateTable::instance().acquire(static_cast<int64_t>(isolateHandle));
+    if (!iso) { badHandle(env, "invalid isolate handle"); return -1; }
+    IsolateCallGuard guard(iso);
+    if (!guard.engaged()) { badHandle(env, "isolate is being destroyed"); return -1; }
+    JSContext *ctx = toContext(contextHandle);
+    if (!iso->ownsContext(ctx)) { badHandle(env, "context does not belong to isolate"); return -1; }
+
+    jsize arrLen = timedOutOut ? env->GetArrayLength(timedOutOut) : 0;
+    if (arrLen < 1) { badHandle(env, "timedOutOut must be boolean[1]"); return -1; }
+    jboolean notTimedOut = JNI_FALSE;
+    env->SetBooleanArrayRegion(timedOutOut, 0, 1, &notTimedOut);
+
+    int ticks = maxTicks > 0 ? maxTicks : 128;
+    int perTick = maxJobsPerTick > 0 ? maxJobsPerTick : 64;
+    int total = 0;
+    jboolean timedOut = JNI_FALSE;
+    /* 整段在 execMutex_ 内：设置预算→循环→清理，避免被其他 JS 操作穿插重置 deadline。 */
+    std::unique_lock<std::recursive_mutex> exec(iso->execLock());
+    iso->setExecBudget(static_cast<int64_t>(budgetMs));
+    for (int t = 0; t < ticks; ++t) {
+        int done = 0;
+        qjsasync::JSExceptionInfo err;
+        int rc = iso->pumpJobs(ctx, perTick, &done, &err);
+        total += done;
+        if (rc == -2) { timedOut = JNI_TRUE; break; } /* 预算耗尽/外部中断：正常结束 */
+        if (rc != 0) { throwError(env, err, iso); return -1; } /* 真 JS 错误 */
+        if (done == 0) break; /* 队列空 */
+    }
+    iso->setExecBudget(0); /* 清理，避免影响后续求值 */
+    env->SetBooleanArrayRegion(timedOutOut, 0, 1, &timedOut);
+    return total;
+    JNI_CATCH_RET(0)
+}
+
 /* 异步求值：只 JS_Eval，不泵 job。异常经 Java 异常回传。 */
 JNIEXPORT void JNICALL
 Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativeEvaluateAsync(

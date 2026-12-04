@@ -11,13 +11,18 @@ import com.whl.quickjs.wrapper.QuickJSException;
 import com.whl.quickjs.wrapper.QuickJSIsolate;
 
 import java.io.Closeable;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
 
 /**
  * Spider 单运行时引擎（父子上下文模式的宿主）。
@@ -40,8 +45,17 @@ public final class QuickJsEngine implements Closeable {
     private final ExecutorService executor;
     private final SpiderModuleLoader moduleLoader;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    /** 异步事务 token 序列：每次 callAsyncInline 生成唯一 id 写入 __spider_done，杜绝旧事务残留 job 误判。 */
+    private static final AtomicLong TRANSACTION_SEQ = new AtomicLong();
     /** 最近一次 JS 错误报告（业务层异常链路的可观测出口；volatile 供跨线程读取）。 */
     private volatile JsErrorReport lastError;
+    /**
+     * 在途异步事务的 Future。close() 时对未完成的 Future 主动 completeExceptionally，
+     * 杜绝「任务被 shutdownNow 丢弃 → 调用方 out.get() 永久阻塞」的悬挂窗口。
+     * 用 ConcurrentHashMap.newKeySet() 支持提交线程与 close 线程并发增删。
+     */
+    private final java.util.Set<CompletableFuture<Object>> pendingFutures =
+            ConcurrentHashMap.newKeySet();
 
     /**
      * JS 栈上限：把无限递归/深度嵌套从 native C 栈溢出（SIGSEGV，Java 无法捕获、崩溃引擎/App）
@@ -174,25 +188,7 @@ public final class QuickJsEngine implements Closeable {
 
     /** 在单线程池 + 引擎锁内执行异步求值事务（timeoutMs 为真实毫秒超时）。 */
     public Object callAsync(long ctx, String body, String tag, long timeoutMs) {
-        CompletableFuture<Object> out = new CompletableFuture<>();
-        execute(() -> {
-            synchronized (engineLock) {
-                try { out.complete(callAsyncInline(ctx, body, tag, timeoutMs, DEFAULT_ASYNC_IDLE_WAIT_MS)); }
-                catch (Throwable t) {
-                    if (lastError == null) lastError = JsErrorReport.from(t);
-                    out.completeExceptionally(t);
-                }
-            }
-        });
-        try { return out.get(); }
-        catch (java.util.concurrent.ExecutionException e) {
-            Throwable c = e.getCause();
-            if (c instanceof RuntimeException) throw (RuntimeException) c;
-            throw new RuntimeException(c);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("interrupted", e);
-        }
+        return submitAsync(() -> callAsyncInline(ctx, body, tag, timeoutMs, DEFAULT_ASYNC_IDLE_WAIT_MS));
     }
 
     /**
@@ -222,17 +218,43 @@ public final class QuickJsEngine implements Closeable {
         //   ① setMaxStackSize —— 递归崩溃 SIGSEGV 转为可捕获的 JS InternalError；
         //   ② takeUnhandledRejection 提取 Error.stack —— rejected Promise 保留 file:line:col。
         // 业务层只负责：清零上次报告 → 记录本次异常报告 → 原样上抛（铁律 C：不改语义）。
-        String expr = "(async function(){ globalThis.__spider_ret = undefined;" + body + "})();";
+        //
+        // #108 打磨①：引入 __spider_done 完成标志。旧逻辑用「__spider_ret != null」判定事务完成，
+        // 但源接口合法地返回 undefined/null 时该值恒为 null，导致每次都要跑满 timeoutMs（如 10s）
+        // 才返回——确定的接口卡顿。现由 async IIFE 的 finally 无条件置 done=true，
+        // Java 侧以 done 为准：done 后即便 ret 为 null 也是合法结果，立即返回。
+        // 异常路径仍由 native takeUnhandledRejection 原样抛错（finally 不改变异常语义）。
+        long token = TRANSACTION_SEQ.incrementAndGet();
+        String expr = "(async function(){ globalThis.__spider_ret = undefined; globalThis.__spider_done = 0;"
+                + " try { " + body + " } finally { globalThis.__spider_done = " + token + "; } })();";
         lastError = null;
+        // #108 打磨③：eval 阶段超时兜底。body 顶层若含同步死循环（如 while(true){} 无 await），
+        // evaluateAsync 会在 deadline 计算之前就卡住。这里启用 runtime 级 eval 超时，
+        // 使 prepareExecution 的 interrupt handler 在 timeoutMs 后中断同步死循环。
+        // pump 阶段由 budget deadline 优先覆盖（prepareExecution 中 execDeadlineAbsMs_ 优先），
+        // 两者不冲突；事务结束在 finally 复位为 0，避免污染后续同步 evaluate/module 编译。
+        isolate.setEvaluationTimeout(Math.max(1L, timeoutMs));
         try {
+            // 显式重置，杜绝上一次事务残留的 token 造成误判。
+            isolate.setProperty(ctx, "__spider_done", 0L);
+            isolate.setProperty(ctx, "__spider_ret", null);
             isolate.evaluateAsync(ctx, expr, tag + ".js");
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
                     Math.max(1L, timeoutMs));
             Object v = null;
+            boolean[] pumpStatus = new boolean[1];
             do {
-                isolate.pumpUntilIdle(ctx, 128);
-                v = isolate.getProperty(ctx, "__spider_ret");
-                if (v != null) return v;
+                // #108 打磨②：把剩余预算下推到 C 层，job 内死循环能在 deadline 处被中断，
+                // 不再出现「单次 pumpUntilIdle 内部死循环、Java 侧 deadline 来不及生效」的挂起。
+                long remainingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
+                if (remainingMs <= 0) break;
+                isolate.pumpUntilIdleBudget(ctx, 128, remainingMs, pumpStatus);
+                Object doneFlag = isolate.getProperty(ctx, "__spider_done");
+                // 只认本次 token：旧事务残留 job 写入的是旧 token，不会误判为本次完成。
+                if (doneFlag instanceof Number && ((Number) doneFlag).longValue() == token) {
+                    // 事务已完成：ret 可能为 null（源返回 undefined），这也是合法结果。
+                    return isolate.getProperty(ctx, "__spider_ret");
+                }
                 // 无 job 时短休眠，让后台 HTTP 线程获得真实时间片完成跨线程 resolve。
                 try { Thread.sleep(Math.max(1L, idleWaitMs)); }
                 catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
@@ -243,6 +265,9 @@ public final class QuickJsEngine implements Closeable {
             // 这里统一记录结构化报告并原样上抛，供业务层可观测。
             lastError = JsErrorReport.from(t);
             throw t;
+        } finally {
+            // 复位 eval 超时，避免污染本 context 后续同步 evaluate / module 编译。
+            try { isolate.setEvaluationTimeout(0L); } catch (Throwable ignored) {}
         }
     }
 
@@ -259,16 +284,33 @@ public final class QuickJsEngine implements Closeable {
      * @param args    实参（Java 值；RawJs 需先 evaluateRef 成句柄，由调用方转换）
      */
     public Object callAsyncRef(long ctx, String objExpr, String method, Object... args) {
+        return submitAsync(() -> callAsyncRefInline(ctx, objExpr, method, args));
+    }
+
+    /**
+     * 统一的异步事务提交模板：单线程池 + 引擎锁内执行 work，Future 纳入 {@link #pendingFutures}
+     * 追踪。关键修复——execute() 抛 RejectedExecutionException（close 竞态）时，立即
+     * completeExceptionally 而非让 out 永远悬挂；正常结束时 finally 移除追踪，避免集合膨胀。
+     */
+    private Object submitAsync(Supplier<Object> work) {
+        if (closed.get()) throw new IllegalStateException("engine closed");
         CompletableFuture<Object> out = new CompletableFuture<>();
-        execute(() -> {
-            synchronized (engineLock) {
-                try { out.complete(callAsyncRefInline(ctx, objExpr, method, args)); }
-                catch (Throwable t) {
-                    if (lastError == null) lastError = JsErrorReport.from(t);
-                    out.completeExceptionally(t);
+        pendingFutures.add(out);
+        try {
+            execute(() -> {
+                synchronized (engineLock) {
+                    try { out.complete(work.get()); }
+                    catch (Throwable t) {
+                        if (lastError == null) lastError = JsErrorReport.from(t);
+                        out.completeExceptionally(t);
+                    }
                 }
-            }
-        });
+            });
+        } catch (Throwable submitFailure) {
+            // execute 失败（引擎已关/线程池已 shutdown）：绝不留下悬挂的 Future。
+            pendingFutures.remove(out);
+            out.completeExceptionally(submitFailure);
+        }
         try { return out.get(); }
         catch (java.util.concurrent.ExecutionException e) {
             Throwable c = e.getCause();
@@ -277,6 +319,8 @@ public final class QuickJsEngine implements Closeable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new RuntimeException("interrupted", e);
+        } finally {
+            pendingFutures.remove(out);
         }
     }
 
@@ -355,10 +399,33 @@ public final class QuickJsEngine implements Closeable {
         return isolate.evaluateModule(ctx, script, moduleName);
     }
 
+    /** close 时等待在途任务收敛的上限（毫秒）：兼顾「杜绝 UAF」与「不卡死调用方」。 */
+    private static final long CLOSE_AWAIT_MS = Long.getLong("qjs.close.await.ms", 3000L);
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) return;
-        try { executor.shutdownNow(); } catch (Throwable ignored) {}
+        // ① 先请求中断：正在跑的 JS（含泵送内死循环）在下一个检查点退出，缩短收敛窗口。
+        try { isolate.requestInterrupt(); } catch (Throwable ignored) {}
+        // ② 停止接收新任务并中断在途任务；拿到被丢弃但未开始的任务列表。
+        List<Runnable> neverStarted;
+        try { neverStarted = executor.shutdownNow(); }
+        catch (Throwable t) { neverStarted = java.util.Collections.emptyList(); }
+        // ③ 等待已在执行的任务退出引擎锁与 isolate（有上限，杜绝极端情况卡死 close）。
+        try { executor.awaitTermination(Math.max(1L, CLOSE_AWAIT_MS), TimeUnit.MILLISECONDS); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        // ④ 解除所有仍阻塞的调用方：未开始的任务 + 超时未收敛的任务，统一异常完成。
+        //    绝不让 out.get() 因 shutdownNow 丢弃任务而永久挂起。
+        IllegalStateException closedErr = new IllegalStateException("engine closed");
+        for (CompletableFuture<Object> f : pendingFutures) {
+            if (!f.isDone()) f.completeExceptionally(closedErr);
+        }
+        pendingFutures.clear();
+        if (neverStarted != null && !neverStarted.isEmpty()) {
+            // 被丢弃任务的 Runnable 内部 out 也已在 pendingFutures 中被处理（若已提交）。
+            neverStarted.clear();
+        }
+        // ⑤ 此刻已无任务持有 isolate，安全释放 runtime，杜绝 UAF。
         isolate.close();
     }
 }

@@ -332,11 +332,28 @@ public:
         return qjs_interrupt_fired(interruptState_) != 0;
     }
 
-    /* 执行前准备：校准栈基线 + 重置中断标志并设置本次超时 deadline。 */
+    /* 执行前准备：校准栈基线 + 重置中断标志并设置本次超时 deadline。
+       若已通过 setExecDeadline 设置绝对 deadline（单调毫秒），则改为设置
+       「距该绝对时刻的剩余预算」——这样一次长 JNI 调用内的连续 job / 死循环
+       都会被同一个全局 deadline 约束，而不是每个 job 重置一个全新超时窗口。
+       预算耗尽（<=0）时给 1ms 让 interrupt handler 立即触发，绝不静默放宽为「禁用超时」。 */
     void prepareExecution() {
         if (rt_) JS_UpdateStackTop(rt_);
         std::lock_guard<std::mutex> lk(interruptMutex_);
-        qjs_interrupt_reset(interruptState_, timeoutMs_);
+        int64_t budget = timeoutMs_;
+        if (execDeadlineAbsMs_ > 0) {
+            int64_t remaining = execDeadlineAbsMs_ - qjs_now_monotonic_ms();
+            budget = remaining > 0 ? remaining : 1; /* <=0 时立即触发中断 */
+        }
+        qjs_interrupt_reset(interruptState_, budget);
+    }
+
+    /* 设置本次批量泵送的执行预算（相对毫秒，0=清除）。
+       Java 侧 System.nanoTime() 与 CLOCK_MONOTONIC 基准点不同，故只传相对预算，
+       这里换算成 C 层单调时基的绝对 deadline。需在随后的 pumpJobs 调用序列期间
+       保持有效；由 pumpUntilBudget 在同一 execMutex_ 临界区内设置并 RAII 清理。 */
+    void setExecBudget(int64_t budgetMs) {
+        execDeadlineAbsMs_ = budgetMs > 0 ? qjs_now_monotonic_ms() + budgetMs : 0;
     }
 
     /* ---- 求值（异步：只 JS_Eval，不泵 job） ----
@@ -905,7 +922,8 @@ public:
         prepareExecution();
         /* 先投递 Java 侧已完成的异步结果（在 JS 线程调用 resolver） */
         flushResolutions(ctx, err);
-        if (err && !err->message.empty()) return -1; /* flush 中 resolver 抛错 */
+        /* flush 中 resolver 抛错：中断/超时归为 -2（正常退出），真 JS 错误归为 -1 */
+        if (err && !err->message.empty()) return err->interrupted ? -2 : -1;
 
         int done = 0;
         for (int i = 0; i < maxJobs; ++i) {
@@ -921,8 +939,14 @@ public:
             ++done;
         }
         if (jobsDone) *jobsDone = done;
-        /* 泵完检查未处理的 Promise 拒绝 */
-        if (takeUnhandledRejection(ctx, err)) return -1;
+        /* 泵完检查未处理的 Promise 拒绝。
+           中断/超时时，job 内的死循环被 interrupt handler 打断会抛 InternalError: interrupted，
+           QuickJS 将其转成该 Promise 的 rejection 而非让 JS_ExecutePendingJob 返回 <0，
+           因此会走到这里。此时 fired 标志为 1：应作为「中断退出」(-2) 上报，
+           不能伪装成普通 JS 错误 (-1)，否则 deadline 加固形同虚设且污染上层事务。 */
+        if (takeUnhandledRejection(ctx, err)) {
+            return interrupted() ? -2 : -1;
+        }
         return 0;
     }
 
@@ -2237,6 +2261,10 @@ private:
     JSContext *main_ = nullptr;
     void *interruptState_ = nullptr;
     int64_t timeoutMs_ = 0;
+    /* 批量泵送的绝对 deadline（单调毫秒，0=未设）。由 execMutex_ 保护赋值；
+       prepareExecution 在 interruptMutex_ 内读取（赋值发生在持 exec 锁的泵送调用序列，
+       与读取之间无并发写，安全）。 */
+    int64_t execDeadlineAbsMs_ = 0;
     mutable std::mutex interruptMutex_;
 
     std::vector<JSContext *> contexts_;

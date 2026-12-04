@@ -28,4 +28,8 @@ void qjs_interrupt_reset(void *state, int64_t timeout_ms);
 /* 返回 1 表示自上次 reset 以来 handler 已触发中断。 */
 int qjs_interrupt_fired(void *state);
 
+/* 单调时钟（毫秒，CLOCK_MONOTONIC），供宿主计算绝对 deadline。
+   与 handler 内部判定使用同一时基，确保 deadline 语义一致。 */
+int64_t qjs_now_monotonic_ms(void);
+
 #endif // QUICKJS_INTERRUPT_H

@@ -38,6 +38,14 @@ public final class QuickJSIsolate implements Closeable {
     public static final class PendingPromise {
         private final QuickJSIsolate owner;
         private final long handle;
+        /**
+         * once 门控：Promise 只能 settle 一次。异步 HTTP 的「正常回调」与「超时兜底」
+         * 可能竞态同时到达，若无门控会 double-settle——第二次 enqueueResolution 会把
+         * 迟到的结果投递到已完成的 resolver，轻则浪费一次跨线程投递，重则污染后续事务。
+         * CAS 保证 resolve/reject/resolveObject 全局只有第一个生效。
+         */
+        private final java.util.concurrent.atomic.AtomicBoolean settled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
 
         PendingPromise(QuickJSIsolate owner, long handle) {
             this.owner = owner;
@@ -45,26 +53,28 @@ public final class QuickJSIsolate implements Closeable {
         }
 
         /** 以 undefined 完成。 */
-        public void resolve() { resolve((String) null, 0, false, 0, null); }
+        public void resolve() { if (trySettle()) owner.resolvePending(handle, 0, false, 0, null); }
 
         /** 以布尔值完成。 */
-        public void resolve(boolean v) { resolve(null, 2, v, 0, null); }
+        public void resolve(boolean v) { if (trySettle()) owner.resolvePending(handle, 2, v, 0, null); }
 
         /** 以数值完成。 */
-        public void resolve(double v) { resolve(null, 3, false, v, null); }
+        public void resolve(double v) { if (trySettle()) owner.resolvePending(handle, 3, false, v, null); }
 
         /** 以字符串完成。 */
-        public void resolve(String v) { resolve(null, 4, false, 0, v); }
+        public void resolve(String v) { if (trySettle()) owner.resolvePending(handle, 4, false, 0, v); }
 
         /** 以任意 Java 对象完成（Map/Collection/数组/基础类型的数据直通，供异步 HTTP 响应等复合值）。 */
-        public void resolveObject(Object v) { owner.resolvePendingObject(handle, v); }
+        public void resolveObject(Object v) { if (trySettle()) owner.resolvePendingObject(handle, v); }
 
         /** 拒绝该 Promise，reason 为字符串。 */
-        public void reject(String reason) { resolve(reason, 5, false, 0, reason); }
+        public void reject(String reason) { if (trySettle()) owner.resolvePending(handle, 5, false, 0, reason); }
 
-        private void resolve(String ignored, int kind, boolean b, double d, String text) {
-            owner.resolvePending(handle, kind, b, d, text);
-        }
+        /** 是否已 settle（供诊断/测试观察；正常业务无需关心）。 */
+        public boolean isSettled() { return settled.get(); }
+
+        /** CAS 抢占 settle 权：只有第一个调用者返回 true。 */
+        private boolean trySettle() { return settled.compareAndSet(false, true); }
 
         /** 供 native 读出该 Promise 的句柄，以返回真正的 JS Promise。 */
         public long getHandle() { return handle; }
@@ -334,6 +344,23 @@ public final class QuickJSIsolate implements Closeable {
         return nativePumpUntilIdle(nativeHandle, contextHandle, maxTicks, 64);
     }
 
+    /**
+     * deadline 驱动的批量泵送：单次 JNI 调用内以 {@code budgetMs}（相对毫秒）约束整个
+     * 泵送循环。某个 job 内含死循环时，C 层 interrupt handler 会在预算耗尽处中断 JS，
+     * 本次调用不再无限挂起。
+     *
+     * <p>返回的 status 数组：{@code status[0]=true} 表示因预算耗尽/外部中断提前退出
+     * （非 JS 错误，调用方应判定事务超时）；真正的 JS 错误仍抛 {@link QuickJSException}。
+     *
+     * @return 本次执行的 job 数
+     */
+    public int pumpUntilIdleBudget(long contextHandle, int maxTicks, long budgetMs, boolean[] status) {
+        checkOpen();
+        if (status == null || status.length < 1) throw new IllegalArgumentException("status must be boolean[1]");
+        return nativePumpUntilIdleBudget(nativeHandle, contextHandle, maxTicks, 64,
+                Math.max(1L, budgetMs), status);
+    }
+
     /* ---------- 错误捕捉 / 中断 ---------- */
 
     /** 设置超时（毫秒，<=0 禁用）。在下一次求值/泵 job 时生效。 */
@@ -587,10 +614,12 @@ public final class QuickJSIsolate implements Closeable {
      * {@link JSMethod} 注入为 JS 全局函数；{@link ContextSetter} 方法在注入前
      * 被调用，用于把 QuickJSIsolate / context 句柄注入业务对象（深度交互）。
      *
-     * <p>注入名规则：{@code @Function(name="x")} 用 x；{@code @JSMethod} 或
-     * {@code @Function} 空名用 Java 方法名。返回值/参数走完整数据直通。
+     * <p>注入名规则：{@code @JSMethod(signature="f(String,int)")} 用签名中的方法名并按类型
+     * 签名精确消歧同名重载；否则 {@code @Function(name="x")} 用 x；空名用 Java 方法名。
+     * 同名多个重载会合并为一个 JS 函数，由重载分发器按实参类型选最佳匹配；无签名的
+     * 单方法与原有行为完全一致（向后兼容）。返回值/参数走完整数据直通。
      *
-     * @return 注入的函数数量
+     * @return 注入的函数数量（重载组计为一个）
      */
     public int bind(long contextHandle, Object receiver) {
         checkOpen();
@@ -610,27 +639,72 @@ public final class QuickJSIsolate implements Closeable {
             }
         }
 
-        final AtomicInteger bound = new AtomicInteger();
+        /* 计算每个方法的注入名与显式 signature，按注入名分组以支持同名重载消歧。 */
+        java.util.Map<String, java.util.List<OverloadDispatcher.Candidate>> groups =
+                new java.util.LinkedHashMap<>();
         for (Method m : methods) {
             Function fn = m.getAnnotation(Function.class);
             JSMethod jm = m.getAnnotation(JSMethod.class);
             if (fn == null && jm == null) continue;
-            String jsName = (fn != null && !fn.name().isEmpty()) ? fn.name() : m.getName();
+            OverloadDispatcher.Sig sig = jm == null ? null : OverloadDispatcher.parse(jm.signature());
+            String jsName = jsNameOf(fn, jm, m);
+            if (sig == null) {
+                /* 无显式签名：记录为单方法候选（宽松匹配），同名出现多个即启用重载分发。 */
+                groups.computeIfAbsent(jsName, k -> new java.util.ArrayList<>())
+                      .add(new OverloadDispatcher.Candidate(m, m.getParameterTypes(), false));
+            } else {
+                /* 显式签名：按 token 解析声明形参，标记 explicit 优先。 */
+                Class<?>[] formals = new Class<?>[sig.types.length];
+                for (int i = 0; i < sig.types.length; i++) formals[i] = OverloadDispatcher.typeOf(sig.types[i]);
+                groups.computeIfAbsent(jsName, k -> new java.util.ArrayList<>())
+                      .add(new OverloadDispatcher.Candidate(m, formals, true));
+            }
+        }
+
+        final AtomicInteger bound = new AtomicInteger();
+        for (java.util.Map.Entry<String, java.util.List<OverloadDispatcher.Candidate>> e : groups.entrySet()) {
+            final String jsName = e.getKey();
+            final java.util.List<OverloadDispatcher.Candidate> cands = e.getValue();
             bound.incrementAndGet();
-            registerFunction(contextHandle, jsName, args -> {
-                try {
-                    return m.invoke(receiver, adaptArgs(m.getParameterTypes(), args));
-                } catch (IllegalAccessException e) {
-                    throw new QuickJSException("Access denied: " + m.getName() + " - " + e.getMessage());
-                } catch (InvocationTargetException e) {
-                    Throwable cause = e.getCause();
-                    if (cause instanceof QuickJSException) throw (QuickJSException) cause;
-                    if (cause instanceof RuntimeException) throw (RuntimeException) cause;
-                    throw new QuickJSException(m.getName() + " threw: " + cause);
-                }
-            });
+            if (cands.size() == 1 && !cands.get(0).explicit) {
+                /* 无签名单方法：走原有简单路径，行为完全不变（向后兼容）。 */
+                final Method m = cands.get(0).method;
+                registerFunction(contextHandle, jsName, args -> invokeMethod(receiver, m, args));
+            } else {
+                /* 重载组 / 显式签名：注册单一分发器，按实参选最佳重载。 */
+                registerFunction(contextHandle, jsName, args -> {
+                    Method chosen = OverloadDispatcher.resolve(cands, args);
+                    if (chosen == null) {
+                        throw new QuickJSException("No overload of " + jsName + " matches args: "
+                                + java.util.Arrays.toString(args));
+                    }
+                    return invokeMethod(receiver, chosen, args);
+                });
+            }
         }
         return bound.get();
+    }
+
+    /** 统一计算注解方法的 JS 注入名：signature 名 > @Function.name > Java 方法名。 */
+    private static String jsNameOf(Function fn, JSMethod jm, Method m) {
+        OverloadDispatcher.Sig sig = jm == null ? null : OverloadDispatcher.parse(jm.signature());
+        if (sig != null && !sig.name.isEmpty()) return sig.name;
+        if (fn != null && !fn.name().isEmpty()) return fn.name();
+        return m.getName();
+    }
+
+    /** 反射调用单个方法并统一异常转译（QuickJSException 原样透传，其余包装）。 */
+    private static Object invokeMethod(Object receiver, Method m, Object[] args) {
+        try {
+            return m.invoke(receiver, adaptArgs(m.getParameterTypes(), args));
+        } catch (IllegalAccessException e) {
+            throw new QuickJSException("Access denied: " + m.getName() + " - " + e.getMessage());
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof QuickJSException) throw (QuickJSException) cause;
+            if (cause instanceof RuntimeException) throw (RuntimeException) cause;
+            throw new QuickJSException(m.getName() + " threw: " + cause);
+        }
     }
 
     /** 取消类注入：解绑该 receiver 注入的所有具名函数。 */
@@ -640,7 +714,7 @@ public final class QuickJSIsolate implements Closeable {
             Function fn = m.getAnnotation(Function.class);
             JSMethod jm = m.getAnnotation(JSMethod.class);
             if (fn == null && jm == null) continue;
-            String jsName = (fn != null && !fn.name().isEmpty()) ? fn.name() : m.getName();
+            String jsName = jsNameOf(fn, jm, m);
             Integer id = functionIds.remove(jsName);
             if (id != null) unregisterCallback(id);
         }
@@ -671,8 +745,8 @@ public final class QuickJSIsolate implements Closeable {
         }
     }
 
-    /** 按形参类型把 JS→Java 直传得到的 Object[] 适配为反射调用参数。 */
-    private static Object[] adaptArgs(Class<?>[] formals, Object[] actual) {
+    /** 按形参类型把 JS→Java 直传得到的 Object[] 适配为反射调用参数（包可见，供重载分发/类桥复用）。 */
+    static Object[] adaptArgs(Class<?>[] formals, Object[] actual) {
         if (formals.length == 0) return new Object[0];
         Object[] out = new Object[formals.length];
         for (int i = 0; i < formals.length; i++) {
@@ -978,6 +1052,10 @@ public final class QuickJSIsolate implements Closeable {
                                       boolean[] hadErrorOut);
     private native int nativePumpUntilIdle(long isolateHandle, long contextHandle,
                                            int maxTicks, int maxJobsPerTick);
+    /** deadline 驱动的批量泵送：单次 JNI 调用内用相对预算约束整个循环，超时经 timedOut[0] 回传（不抛异常）。 */
+    private native int nativePumpUntilIdleBudget(long isolateHandle, long contextHandle,
+                                                 int maxTicks, int maxJobsPerTick,
+                                                 long budgetMs, boolean[] timedOut);
     private native void nativeEvaluateAsync(long isolateHandle, long contextHandle,
                                             String script, String fileName);
     private native void nativeSetEvaluationTimeout(long isolateHandle, long timeoutMs);

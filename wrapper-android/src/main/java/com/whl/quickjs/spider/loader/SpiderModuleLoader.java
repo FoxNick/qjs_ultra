@@ -104,10 +104,87 @@ public final class SpiderModuleLoader implements ModuleLoader {
         return code == null ? null : rewriteSpiderToken(code);
     }
 
+    /**
+     * 把源码里的裸 {@code __JS_SPIDER__} 标识符重写为 {@code globalThis.__JS_SPIDER__}。
+     *
+     * <p>#109 打磨：旧实现用 {@code String.replace} 无差别替换，会误伤字符串字面量与注释里的
+     * 同名文本（如日志 {@code "__JS_SPIDER__ missing"} 被改成 {@code "globalThis.__JS_SPIDER__ missing"}，
+     * 改变源作者意图）。现改为词法扫描：只在「代码态」且标识符边界处替换，
+     * 字符串（' " `）、注释（// /* * /）内的出现原样保留。
+     */
+    private static final String SPIDER_TOKEN = "__JS_SPIDER__";
+    private static final String SPIDER_TOKEN_FULL = "globalThis.__JS_SPIDER__";
+
     private static String rewriteSpiderToken(String s) {
-        return s.contains("__JS_SPIDER__")
-                ? s.replace("__JS_SPIDER__", "globalThis.__JS_SPIDER__")
-                : s;
+        if (s == null || s.indexOf("__JS_SPIDER__") < 0) return s;
+        // 已带前缀的出现直接跳过：扫描时若前一个标识符字符是 '.' 则不替换。
+        StringBuilder out = new StringBuilder(s.length() + 32);
+        final int n = s.length();
+        int i = 0;
+        char quote = 0;          // 当前字符串定界符：' " ` ；0=代码态
+        boolean inLineComment = false;
+        boolean inBlockComment = false;
+        while (i < n) {
+            char c = s.charAt(i);
+            if (inLineComment) {
+                out.append(c);
+                if (c == '\n' || c == '\r') inLineComment = false;
+                i++;
+                continue;
+            }
+            if (inBlockComment) {
+                out.append(c);
+                if (c == '*' && i + 1 < n && s.charAt(i + 1) == '/') {
+                    out.append('/'); i += 2; inBlockComment = false;
+                } else i++;
+                continue;
+            }
+            if (quote != 0) {
+                out.append(c);
+                if (c == '\\' && i + 1 < n) { out.append(s.charAt(i + 1)); i += 2; continue; }
+                if (c == quote) quote = 0;
+                i++;
+                continue;
+            }
+            // 代码态：识别注释/字符串起点
+            if (c == '/' && i + 1 < n && s.charAt(i + 1) == '/') {
+                inLineComment = true; out.append(c); i++; continue;
+            }
+            if (c == '/' && i + 1 < n && s.charAt(i + 1) == '*') {
+                inBlockComment = true; out.append(c); i++; continue;
+            }
+            if (c == '\'' || c == '"' || c == '`') { quote = c; out.append(c); i++; continue; }
+            // 代码态：匹配 token 且左右均为标识符边界（避免替换 a__JS_SPIDER__ 或已有 globalThis. 前缀）
+            if (s.startsWith(SPIDER_TOKEN, i) && isLeftBoundary(s, i - 1) && isRightBoundary(s, i + SPIDER_TOKEN.length())) {
+                out.append(SPIDER_TOKEN_FULL);
+                i += SPIDER_TOKEN.length();
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
+    }
+
+    /**
+     * 左边界：前一个字符不能是标识符字符，也不能是 '.'——
+     * 排除 '.' 是为了不把已有的 {@code globalThis.__JS_SPIDER__} 重复替换成
+     * {@code globalThis.globalThis.__JS_SPIDER__}。
+     */
+    private static boolean isLeftBoundary(String s, int p) {
+        if (p < 0 || p >= s.length()) return true;
+        char ch = s.charAt(p);
+        return !(Character.isLetterOrDigit(ch) || ch == '_' || ch == '$' || ch == '.');
+    }
+
+    /**
+     * 右边界：后一个字符不能是标识符字符；'.' 允许——
+     * {@code __JS_SPIDER__.init()} 的属性访问是合法替换场景。
+     */
+    private static boolean isRightBoundary(String s, int p) {
+        if (p < 0 || p >= s.length()) return true;
+        char ch = s.charAt(p);
+        return !(Character.isLetterOrDigit(ch) || ch == '_' || ch == '$');
     }
 
     /** 缓存 key：去掉 query/fragment 与末尾斜杠差异，保持写读一致。 */

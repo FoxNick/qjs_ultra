@@ -31,6 +31,10 @@ static int64_t qjs_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+int64_t qjs_now_monotonic_ms(void) {
+    return qjs_now_ms();
+}
+
 static int qjs_interrupt_handler(JSRuntime *rt, void *opaque) {
     (void)rt;
     QjsInterruptState *state = (QjsInterruptState *)opaque;
