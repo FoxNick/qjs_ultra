@@ -131,6 +131,14 @@ public final class QuickJsEngine implements Closeable {
         } catch (Throwable ignore) {
             // 纯 Java stub 未配置 assets 路径时跳过；测试可显式注入。
         }
+        // 标准 Web API（Fetch/XHR/Headers/AbortController）：移植自 sol-browser 的对象模型层，
+        // 底层复用 http.js 的 _http 网络桥。装载失败不影响原版 req 链路。
+        try {
+            String webApiJs = com.github.catvod.utils.Asset.read("js/lib/webapi.js");
+            if (webApiJs != null && !webApiJs.isEmpty()) isolate.installSharedModule(webApiJs, "webapi.js");
+        } catch (Throwable ignore) {
+            // 未配置 assets 时跳过——原版 req 语义不受影响。
+        }
     }
 
     public QuickJSIsolate isolate() { return isolate; }

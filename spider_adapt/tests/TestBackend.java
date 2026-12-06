@@ -57,18 +57,24 @@ final class TestBackend implements AutoCloseable {
     private volatile ProxyHandler defaultProxy;
     private final AtomicInteger proxyCalls = new AtomicInteger();
 
-    /** 一条响应规则：content + 延迟毫秒 + 可选 contentType。 */
+    /** 一条响应规则：content + 延迟毫秒 + 可选 contentType + 可选状态码(默认200)。 */
     static final class Responder {
         final String content;
         final int delayMs;
         final String contentType;
         final byte[] binary;
+        int status = 200;
+        Map<String, String> extraHeaders = null;
         Responder(String content, int delayMs, String contentType) {
             this.content = content; this.delayMs = delayMs; this.contentType = contentType; this.binary = null;
         }
         Responder(byte[] binary, int delayMs, String contentType) {
             this.content = null; this.delayMs = delayMs; this.contentType = contentType; this.binary = binary;
         }
+        /** 链式设置状态码（供 4xx/5xx 响应测试）。 */
+        Responder status(int code) { this.status = code; return this; }
+        /** 链式附加响应头（供 set-cookie 等测试）。 */
+        Responder headers(Map<String, String> h) { this.extraHeaders = h; return this; }
     }
 
     static final class Captured {
@@ -173,7 +179,10 @@ final class TestBackend implements AutoCloseable {
         byte[] out = r.binary != null ? r.binary : r.content.getBytes(StandardCharsets.UTF_8);
         String ct = r.contentType == null ? "application/octet-stream" : r.contentType;
         ex.getResponseHeaders().set("Content-Type", ct);
-        ex.sendResponseHeaders(200, out.length);
+        if (r.extraHeaders != null)
+            for (Map.Entry<String, String> eh : r.extraHeaders.entrySet())
+                ex.getResponseHeaders().add(eh.getKey(), eh.getValue());
+        ex.sendResponseHeaders(r.status, out.length);
         try (OutputStream os = ex.getResponseBody()) { os.write(out); }
     }
 

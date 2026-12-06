@@ -12,7 +12,7 @@ echo "== [1/10] 编译 wrapper + 适配源码 + android stub =="
 javac -nowarn -cp "$DEPS" -d build/classes \
   $(find "$QJF/wrapper-android/src/main/java" -name '*.java') \
   $(find tests/android-stub -name '*.java') \
-  tests/TestProviders.java tests/TestBackend.java tests/SpiderAdaptSuite.java tests/SpiderAdaptLeak.java tests/SpiderConcurrentSuite.java tests/HttpConfigSuite.java tests/RealHttpPerfSuite.java tests/RealSourceSuite.java tests/RealSourceProbe.java tests/JsErrorSuite.java tests/JsErrorProbe.java tests/JsCrashProbe.java tests/HardeningSuite.java tests/HardeningStress.java tests/JSHandleSuite.java tests/JSHandleStress.java tests/JSInjectRefSuite.java tests/SpiderRestoreSuite.java tests/BindingHostSuite.java tests/AppSeamlessSuite.java tests/ProxyServletSuite.java tests/NanoProxySuite.java tests/HttpMethodSuite.java tests/JSMethodSignatureSuite.java tests/JsInterfaceProxySuite.java tests/SafeClassRegistrySuite.java tests/AsyncDeadlineSuite.java tests/AsyncLifecycleSuite.java tests/AsyncOrchestrationSuite.java tests/ApiConsistencySuite.java
+  tests/TestProviders.java tests/TestBackend.java tests/SpiderAdaptSuite.java tests/SpiderAdaptLeak.java tests/SpiderConcurrentSuite.java tests/HttpConfigSuite.java tests/RealHttpPerfSuite.java tests/RealSourceSuite.java tests/RealSourceProbe.java tests/JsErrorSuite.java tests/JsErrorProbe.java tests/JsCrashProbe.java tests/HardeningSuite.java tests/HardeningStress.java tests/JSHandleSuite.java tests/JSHandleStress.java tests/JSInjectRefSuite.java tests/SpiderRestoreSuite.java tests/BindingHostSuite.java tests/AppSeamlessSuite.java tests/ProxyServletSuite.java tests/NanoProxySuite.java tests/HttpMethodSuite.java tests/JSMethodSignatureSuite.java tests/JsInterfaceProxySuite.java tests/SafeClassRegistrySuite.java tests/AsyncDeadlineSuite.java tests/AsyncLifecycleSuite.java tests/AsyncOrchestrationSuite.java tests/ApiConsistencySuite.java tests/WebApiSuite.java tests/FetchConformanceSuite.java
 
 echo "== [2/10] 功能套件（21 项）=="
 LD_LIBRARY_PATH=lib java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" SpiderAdaptSuite
@@ -70,6 +70,10 @@ echo "== [9k/10] 异步编排正确性（37 项 / undefined 快速返回+token �
 LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AsyncOrchestrationSuite
 echo "== [9l/10] 数据直通与 API 一致性（16 项 / 词法边界+类型错误上下文+共享调度池）=="
 LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
+echo "== [9m/10] 标准 Web API Fetch（12 项 / sol-browser 对象模型移植）=="
+LD_LIBRARY_PATH=lib timeout 120 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" WebApiSuite
+echo "== [9n/10] Fetch 标准一致性（48 项 / Node 基准逐字段对比）=="
+LD_LIBRARY_PATH=lib timeout 60 java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" FetchConformanceSuite
 echo "== [10/10] 压力测试（SpiderAdapt 500 + 综合加固 300 + 句柄 API 200 轮，RSS 权威判据）=="
 LD_LIBRARY_PATH=lib java -Xmx256m -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" SpiderAdaptLeak 500
 LD_LIBRARY_PATH=lib java -Xmx256m -cp "$DEPS:build/classes" HardeningStress 300
@@ -133,6 +137,12 @@ if [ "$MODE" = "asan" ]; then
     LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" AsyncOrchestrationSuite
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
     LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
+  echo "--- ASAN 标准 Web API Fetch ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" WebApiSuite
+  echo "--- ASAN Fetch 标准一致性 ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" FetchConformanceSuite
   echo "--- ASAN 句柄 API 压力（RSS 判据关闭）---"
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=0:verify_asan_link_order=0 \
     LD_LIBRARY_PATH=build-asan java -Xmx256m -Dspider.leak.asan=true -cp "$DEPS:build/classes" JSHandleStress 80
@@ -190,6 +200,14 @@ if [ "$MODE" = "asan" ]; then
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
     LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
     LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" ApiConsistencySuite
+  echo "--- LSan 标准 Web API Fetch ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" WebApiSuite
+  echo "--- LSan Fetch 标准一致性 ---"
+  LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
+    LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
+    LD_LIBRARY_PATH=build-asan java -Dspider.adapt="$PWD" -cp "$DEPS:build/classes" FetchConformanceSuite
   echo "--- LSan 真实 HTTP 性能（okhttp3 后端）---"
   LD_PRELOAD="$ASANLIB" ASAN_OPTIONS=detect_leaks=1:verify_asan_link_order=0 \
     LSAN_OPTIONS=suppressions=build-asan/lsan.supp:print_suppressions=0 \
