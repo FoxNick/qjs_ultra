@@ -21,10 +21,21 @@ set(QJS_DIR ${PROJ_ROOT}/native/quickjs)
 # ---- 引擎自包含静态库（含全部扩展与第三方库）----
 add_subdirectory(${EXT_DIR} ${CMAKE_BINARY_DIR}/qjs_engine EXCLUDE_FROM_ALL)
 
-# ---- bridge 共享库 ----
-add_library(quickjs_bridge SHARED
-        bridge/quickjs_bridge.c
-        )
+# ---- bridge 库 ----
+# iOS 只能静态链接（App Store / 侧载包禁止 dlopen 非随包签名二进制），
+# 其余平台维持 SHARED（so / dll / dylib 直接分发）。
+# 注意：iOS 静态库必须让宿主用 -force_load / -all_load 链接，否则 archive
+# 里没被引用的目标文件会被链接器丢弃，qjs_* 符号在 DynamicLibrary.process()
+# 里取不到（详见 README「iOS 接入」）。
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    add_library(quickjs_bridge STATIC
+            bridge/quickjs_bridge.c
+            )
+else()
+    add_library(quickjs_bridge SHARED
+            bridge/quickjs_bridge.c
+            )
+endif()
 # 引擎头（quickjs.h / cutils.h / quickjs-libc.h）与 ext 公共头由
 # qjs_engine 的 PUBLIC include 提供，这里补充 quickjs 根目录供 libc 头解析
 target_include_directories(quickjs_bridge PRIVATE ${QJS_DIR})
@@ -65,6 +76,13 @@ set(_QJS_LINK_FLAGS
     -Wl,--exclude-libs,ALL
     -Wl,--strip-all
 )
+
+# iOS 是 STATIC 目标，不存在「链接期选项」这回事——传 -Wl,* 给静态库无意义
+# 且 apple ld 不认 GNU 风格参数（--exclude-libs / --strip-all 会直接报错）。
+# 静态库只保留编译期优化；裁剪交给宿主 App 的最终链接（-dead_strip）。
+if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    set(_QJS_LINK_FLAGS "")
+endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     # 16KB 内存页对齐（Android 15+ 要求）
@@ -113,9 +131,29 @@ char *strndup(const char *s, size_t n) {
     target_sources(quickjs_bridge PRIVATE ${CMAKE_BINARY_DIR}/mingw_compat_sized_delete.cpp)
 endif()
 
+# iOS 关掉 LTO（2026-12-04 实测根因）：
+#   -flto=thin 让 .o 变成 LLVM bitcode 而非 Mach-O object，`libtool -static`
+#   不认 bitcode、静默丢弃 → 合并后的 .a 里 bridge 那层整个消失（qjs_* 符号
+#   0 个），而 CI 原地 nm 有时还能读到（读的是未合并的 $lib）→ 假阳性。
+#   静态库不需要 LTO：宿主 App 最终链接时开 LTO 会一并优化，效果等价。
+set(_QJS_OPT_FLAGS_IOS
+    -O2
+    -Wno-format-truncation
+    -Wno-stringop-overflow
+    -fno-strict-aliasing
+    -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
+)
+
 if(_QJS_OPT_FLAGS)
-    target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS})
-    target_link_options(quickjs_bridge PRIVATE ${_QJS_LINK_FLAGS})
-    # LTO 链接需要引擎静态库也参与，将优化传给 qjs_engine 的编译
-    target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS})
+    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+        target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS_IOS})
+        target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS_IOS})
+    else()
+        target_compile_options(quickjs_bridge PRIVATE ${_QJS_OPT_FLAGS})
+        target_link_options(quickjs_bridge PRIVATE ${_QJS_LINK_FLAGS})
+        # LTO 链接需要引擎静态库也参与，将优化传给 qjs_engine 的编译
+        target_compile_options(qjs_engine PRIVATE ${_QJS_OPT_FLAGS})
+    endif()
 endif()

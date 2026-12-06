@@ -256,6 +256,337 @@ jobs:
           name: dll-windows-x64
           path: out/*.dll
 
+  # Linux glibc 原生构建：给 DsPlayer 的 packages/tvbox_native/native/linux/{x64,arm64}
+  # 提供与 Android/Windows 同源的引擎（CI/开发机本地测试用，不进 Android 运行时）。
+  #
+  # 为什么必须单独一个 job：Linux 那份是 **glibc 原生**（NEEDED libm.so.6 /
+  # ld-linux-aarch64.so.1），与 Android（bionic：libm.so/liblog.so）不可互换——
+  # 把 Android so 拷进 native/linux/ 会让 Linux 测试 dlopen 直接失败。
+  #
+  # arm64 用 ubuntu-24.04-arm 原生 runner（GitHub 已免费开放公开仓 arm64 runner），
+  # 避免交叉编译工具链与 BoringSSL 汇编生成的坑。
+  build-linux:
+    name: Build linux-${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runs-on: ubuntu-22.04
+          - arch: arm64
+            runs-on: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # BoringSSL 源码编译需要 Go（生成汇编/表格）+ nasm（x86_64 优化汇编）
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Install build deps
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build nasm
+
+      - name: Configure
+        run: |
+          set -e
+          command -v go || { echo "找不到 go（BoringSSL 编译必需）"; exit 1; }
+          go version
+          # CMAKE_POSITION_INDEPENDENT_CODE=ON：BoringSSL 静态库必须 -fPIC。
+          # x86_64 链共享库时非 PIC 目标会报
+          #   relocation R_X86_64_PC32 against symbol `stderr@@GLIBC_2.2.5'
+          #   can not be used when making a shared object; recompile with -fPIC
+          # （aarch64 的 GOT 重定位更宽松所以侥幸能过，Android NDK 默认即 PIC）。
+          cmake -S . -B build/linux-${{ matrix.arch }} -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DQJS_USE_BORINGSSL_SOURCE=ON \
+            -DQJS_ENABLE_JSON5=OFF \
+            -DBUILD_TESTING=OFF
+
+      - name: Build
+        run: cmake --build build/linux-${{ matrix.arch }} -j"$(nproc)"
+
+      - name: Collect and verify
+        run: |
+          set -e
+          arch="${{ matrix.arch }}"
+          mkdir -p out
+          so="build/linux-$arch/libquickjs_bridge.so"
+          [ -f "$so" ] || { echo "未找到产物: $so"; find build -name '*.so' | head; exit 1; }
+          cp "$so" "out/libquickjs_bridge-linux-$arch.so"
+          echo "===== 产物校验 ====="
+          readelf -h "$so" | grep -E 'Class|Machine' | sed 's/^/  /'
+          echo "  so 大小: $(du -h "$so" | cut -f1)"
+          # 必须是 glibc 动态依赖（不是 bionic）—— 这是本 job 存在的理由
+          echo "  动态依赖:"
+          readelf -d "$so" | grep NEEDED | sed 's/.*\[/    /;s/\]//'
+          if readelf -d "$so" | grep -q 'liblog\.so'; then
+            echo "错误：产物依赖 bionic 的 liblog.so，不是 glibc 构建" >&2; exit 1
+          fi
+          # 符号基线校验（与 abi/exports.txt 逐条对齐）
+          mapfile -t expect < <(grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r')
+          mapfile -t actual < <(nm -D --defined-only "$so" | awk '$2=="T"{print $3}' | sort)
+          echo "  导出符号数：期望 ${#expect[@]}，实际 ${#actual[@]}"
+          missing=$(comm -23 <(printf '%s\n' "${expect[@]}" | sort) <(printf '%s\n' "${actual[@]}"))
+          if [ -n "$missing" ]; then echo "缺少导出符号："; echo "$missing" | sed 's/^/    /'; exit 1; fi
+          extra=$(comm -13 <(printf '%s\n' "${expect[@]}" | sort) <(printf '%s\n' "${actual[@]}"))
+          if [ -n "$extra" ]; then
+            echo "新增导出符号（若为有意新增，请同步 abi/exports.txt + Dart 绑定 + 升本体版本）："
+            echo "$extra" | sed 's/^/    /'
+          fi
+          echo "  符号校验通过"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: so-linux-${{ matrix.arch }}
+          path: out/*.so
+
+  # iOS 静态库构建（2026-12-04，DsPlayer 1.3.0 iOS 支持配套）。
+  #
+  # 为什么 iOS 必须静态：App Store 与侧载 ipa 都禁止 dlopen 非随包签名的
+  # 二进制；把 dylib 塞进 ipa 也会被签名校验拒。静态链接进主二进制是唯一路。
+  #
+  # 两个 slice 都是 arm64（Apple Silicon 模拟器 + 真机），但 SDK 不同，
+  # 不能合并成一个 .a——必须分别构建后用 lipo/xcframework 封。
+  # x86_64-sim slice 也顺带出：Intel Mac 上的模拟器要用（成本很低）。
+  #
+  # 产物：libquickjs_bridge-ios-<sdk>-arm64.a
+  #   iphoneos        = 真机
+  #   iphonesimulator = 模拟器（arm64/x86_64 由 CMAKE_OSX_ARCHITECTURES 定）
+  build-ios:
+    name: Build ios-${{ matrix.sdk }}-${{ matrix.arch }}
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk: iphoneos
+            arch: arm64
+            runs-on: macos-latest
+          - sdk: iphonesimulator
+            arch: arm64
+            runs-on: macos-latest
+          - sdk: iphonesimulator
+            arch: x86_64
+            runs-on: macos-latest
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # BoringSSL 源码编译需要 Go（生成汇编/表格）
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Install build deps
+        run: |
+          set -e
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          command -v go || { echo "找不到 go（BoringSSL 编译必需）"; exit 1; }
+          go version
+          xcodebuild -version
+
+      - name: Configure
+        run: |
+          set -e
+          cmake -S . -B "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=${{ matrix.sdk }} \
+            -DCMAKE_OSX_ARCHITECTURES=${{ matrix.arch }} \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=15.0 \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DQJS_USE_BORINGSSL_SOURCE=ON \
+            -DQJS_ENABLE_JSON5=OFF \
+            -DQJS_ENABLE_LTO=OFF \
+            -DBUILD_TESTING=OFF
+          # QJS_ENABLE_LTO=OFF 是必须的（2026-12-04 实测）：
+          # ext/CMakeLists.txt 有一处**独立的** INTERPROCEDURAL_OPTIMIZATION
+          # 开关，与根 CMakeLists 的 -flto 编译选项是两条路径。只去掉后者的话
+          # 产物仍是 LLVM bitcode（libtool 静默丢对象 / lipo 报
+          # "Unknown attribute kind" / xcodebuild 报 "Unknown header: 0xb17c0de"）。
+          grep -i "LTO" "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}/CMakeCache.txt" | head -3 || true
+
+      - name: Build
+        run: cmake --build "build/ios-${{ matrix.sdk }}-${{ matrix.arch }}" -j"$(sysctl -n hw.ncpu)"
+
+      - name: Collect and verify
+        run: |
+          set -e
+          sdk="${{ matrix.sdk }}"; arch="${{ matrix.arch }}"
+          bdir="build/ios-$sdk-$arch"
+          lib="$bdir/libquickjs_bridge.a"
+          [ -f "$lib" ] || { echo "未找到产物: $lib"; find build -name '*.a' | head; exit 1; }
+          mkdir -p out
+
+          # —— 合并成自包含静态库 ——
+          # CMake 的 STATIC 目标不传递依赖：libquickjs_bridge.a 里只有 bridge
+          # 自己的 .o，引擎与 BoringSSL 符号在别的 .a 里。宿主 App 若只链
+          # bridge.a 会报一堆 undefined symbol（qjs_* 依赖 JS_* / CRYPTO_*）。
+          #
+          # 用 libtool -static 合成一个。三个**实测坑**（2026-12-04）：
+          #  ① 必须排除 CMakeLTOTest 残留（CMakeFiles/_CMakeLTOTest-*/bin/libfoo.a）
+          #     —— 那是 CMake 探测 LTO 的临时产物，混进来会干扰合并；
+          #  ② bridge.a 必须**显式列在最前**，且合并后要校验它在（曾出现
+          #     合并结果里 431 个成员全是引擎/BoringSSL、bridge 整层丢失）；
+          #  ③ -o 目标必须预先删除，防某些 libtool 版本 append 而非覆盖。
+          merged="out/libquickjs_bridge-ios-$sdk-$arch.a"
+          rm -f "$merged"
+          deps=$(find "$bdir" -name '*.a' \
+                   ! -path "$lib" \
+                   ! -path '*_CMakeLTOTest-*' \
+                 | tr '\n' ' ')
+          echo "合并依赖库：$deps"
+          if [ -n "$deps" ]; then
+            # shellcheck disable=SC2086
+            libtool -static -o "$merged" "$lib" $deps
+          else
+            cp "$lib" "$merged"
+          fi
+
+          # 硬校验（**不依赖 nm**，2026-12-04 第五轮假阳性教训）：
+          # nm 读 LTO bitcode 或空 archive 时会静默返回 0 行，让 comm 那套
+          # 「两边都空 → missing 也空 → 通过」的判据失效。改用 ar t 直接看
+          # archive 成员表——bridge.c.o 在不在是物理事实，无歧义。
+          bridge_objs=$(ar t "$merged" 2>/dev/null | grep -c 'quickjs_bridge.*\.o' || echo 0)
+          echo "  合并后 archive 里 bridge 目标文件数：$bridge_objs（应为 1）"
+          if [ "$bridge_objs" -lt 1 ]; then
+            echo "::error::合并后的 .a 里没有 quickjs_bridge.c.o —— bridge 层丢失"
+            echo "  merged 成员总数：$(ar t "$merged" 2>/dev/null | wc -l)"
+            echo "  bridge 原始 archive 成员：$(ar t "$lib" 2>/dev/null | head -3)"
+            exit 1
+          fi
+
+          qjs_count=$(nm -g --defined-only "$merged" 2>/dev/null | grep -c ' T _\?qjs_')
+          echo "  合并后 qjs_* 符号数：$qjs_count（应为 67）"
+          if [ "$qjs_count" -lt 60 ]; then
+            echo "::error::合并后 qjs_* 符号缺失（$qjs_count/67），bridge 未正确合并"
+            echo "  bridge 原始 archive 符号数：$(nm -g --defined-only "$lib" 2>/dev/null | grep -c ' T _\?qjs_')"
+            exit 1
+          fi
+
+          echo "===== 产物校验 ====="
+          lipo -info "$merged" | sed 's/^/  /'
+          echo "  大小: $(du -h "$merged" | cut -f1)"
+          file "$merged" | sed 's/^/  /'
+          # 诊断：先确认 bridge 那层自己的符号在（缺了说明 libtool 合并丢了）
+          echo "  --- bridge 原始 archive 的 qjs_* 符号数：$(nm -g --defined-only "$lib" 2>/dev/null | grep -c ' T _\?qjs_' || echo 0)"
+          nm -g --defined-only "$lib" 2>/dev/null | grep ' T _\?qjs_' | head -3 | sed 's/^/      /'
+          echo "  --- merged archive 的 qjs_* 符号数：$(nm -g --defined-only "$merged" 2>/dev/null | grep -c ' T _\?qjs_' || echo 0)"
+          # 符号基线校验：静态库用 nm（非 nm -D，那是动态符号表）
+          # 取**已定义**的全局符号（T），与 abi/exports.txt 对齐。
+          #
+          # ⚠️ 两个坑（2026-12-04 实测）：
+          #  ① macOS 的 `nm -gU` 里 -U 是「只显示 **未定义** 符号」，与 Linux
+          #     的 -U（显示未定义）语义不同但方向一样——用它取导出符号恒为空。
+          #     必须用 --defined-only。
+          #  ② Mach-O 符号名带前导下划线（_qjs_eval），要去掉才能与
+          #     abi/exports.txt（ELF 风格裸名）对齐。
+          expect_file=$(mktemp); actual_file=$(mktemp)
+          trap 'rm -f "$expect_file" "$actual_file"' EXIT
+          grep -vE '^\s*(#|$)' abi/exports.txt | tr -d '\r' | sort -u > "$expect_file"
+          nm -g --defined-only "$merged" 2>/dev/null \
+            | awk '$2=="T"{print $3}' | sed 's/^_//' | sort -u > "$actual_file"
+          echo "  导出符号数：期望 $(wc -l < "$expect_file" | tr -d ' ')，实际 $(wc -l < "$actual_file" | tr -d ' ')"
+          missing=$(comm -23 "$expect_file" "$actual_file")
+          if [ -n "$missing" ]; then
+            echo "缺少导出符号（静态库符号被 -fvisibility=hidden 藏了？）："
+            echo "$missing" | sed 's/^/    /'; exit 1
+          fi
+          echo "  符号校验通过"
+
+      # 只在 device 档生成 xcframework：此时三个 slice 都还没齐（job 并行），
+      # 所以这里只封自己的 slice；完整的三 slice 合成在 release job 前由
+      # 单独的 assemble 步骤做（见 build-ios-xcframework）。
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-a-${{ matrix.sdk }}-${{ matrix.arch }}
+          path: out/*.a
+
+  # 把三个 slice 合成 xcframework（必须在 macOS 上，xcodebuild 是 Apple 工具）。
+  #
+  # ⚠️ 本 job 设为 continue-on-error：它的产物（xcframework.zip）只是**便利包装**，
+  # 真正的消费物是三个裸 .a（DsPlayer 用 ios_qjs_setup.ps1 单文件容错拼装）。
+  # 若因 xcodebuild 结构变化/上游头文件变更等原因挂了，不该连带阻断 Release
+  # ——否则三个 .a 白构建（2026-12-04 实测踩过：cp 一个不存在的头文件就让
+  # Release 整个被 skip）。
+  build-ios-xcframework:
+    name: Assemble ios xcframework
+    needs: [build-ios]
+    runs-on: macos-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download ios static libs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ios-a-*
+          merge-multiple: true
+          path: out
+
+      - name: Assemble xcframework
+        run: |
+          set -e
+          # 注意：本 job 的 checkout 在 $GITHUB_WORKSPACE，out/ 是下载的 artifact。
+          # 下面的 cd out 只影响文件定位，仓内文件要回 ../ 取。
+          SRC_ROOT="$PWD"
+          cd out
+          ls -la
+          # device slice（iphoneos/arm64）与 sim slice（iphonesimulator）必须分
+          # 两个 .a 给 xcframework——跨 SDK 不能合并（LC_BUILD_VERSION 不同）。
+          mkdir -p xc/device xc/sim
+          cp libquickjs_bridge-ios-iphoneos-arm64.a xc/device/libquickjs_bridge.a
+          if [ -f libquickjs_bridge-ios-iphonesimulator-x86_64.a ]; then
+            # lipo -create 只在两个输入都是合法 Mach-O/ar 时可用。
+            # 若产物含 LLVM bitcode（LTO 没关），lipo 会报
+            # "Unknown attribute kind" —— 此时直接失败更清楚，别产残缺包。
+            if ! lipo -create \
+              libquickjs_bridge-ios-iphonesimulator-arm64.a \
+              libquickjs_bridge-ios-iphonesimulator-x86_64.a \
+              -output xc/sim/libquickjs_bridge.a; then
+              echo "::error::lipo 合并 sim slice 失败（产物可能含 LLVM bitcode，检查 QJS_ENABLE_LTO=OFF 是否生效）"
+              exit 1
+            fi
+            echo "sim slice: arm64 + x86_64 已 lipo 合并"
+          else
+            cp libquickjs_bridge-ios-iphonesimulator-arm64.a xc/sim/libquickjs_bridge.a
+            echo "sim slice: 仅 arm64（上游 x86_64 档未产出）"
+          fi
+          # bridge 没有独立头文件（函数声明在 .c 内，Dart 侧走 FFI 按名查找），
+          # 所以不传 -headers。2026-12-04 实测：曾 cp ../bridge/quickjs_bridge.h
+          # 直接 No such file 让整个 job 挂掉。
+          rm -rf quickjs_bridge.xcframework
+          xcodebuild -create-xcframework \
+            -library xc/device/libquickjs_bridge.a \
+            -library xc/sim/libquickjs_bridge.a \
+            -output quickjs_bridge.xcframework
+          # zip（Release 单文件更好取）
+          ditto -c -k --sequesterRsrc --keepParent quickjs_bridge.xcframework \
+            quickjs_bridge-ios-xcframework.zip
+          ls -lh quickjs_bridge-ios-xcframework.zip
+
+      - name: Upload xcframework
+        uses: actions/upload-artifact@v7
+        with:
+          name: ios-xcframework
+          path: out/quickjs_bridge-ios-xcframework.zip
+
   # Dart 包校验：analyze + 用真实 Windows DLL 跑引擎测试。
   # 这是绑定层的**行为验证**——函数签名写错、结构体布局不符、内存管理漏 free
   # 都只会在真正调用的那一刻暴露，静态分析查不出来。
@@ -301,8 +632,17 @@ jobs:
   # 手动触发需勾选 release。PR 不发布（event_name 为 pull_request）。
   release:
     name: Release
-    needs: [build, dart-check]
-    if: ${{ github.event_name == 'push' || github.event.inputs.release == 'true' }}
+    # build-ios-xcframework 是 continue-on-error 的便利产物，不作为硬依赖——
+    # 用 always() 后逐个判必需 job，避免它失败连带 Release 被 skip。
+    needs: [build, dart-check, build-linux, build-ios-xcframework]
+    if: >-
+      ${{
+        always() &&
+        (github.event_name == 'push' || github.event.inputs.release == 'true') &&
+        needs.build.result == 'success' &&
+        needs.dart-check.result == 'success' &&
+        needs.build-linux.result == 'success'
+      }}
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -322,32 +662,67 @@ jobs:
           merge-multiple: true
           path: out
 
+      - name: Download linux so
+        uses: actions/download-artifact@v7
+        with:
+          pattern: so-linux-*
+          merge-multiple: true
+          path: out
+
+      - name: Download ios static libs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ios-a-*
+          merge-multiple: true
+          path: out
+
+      - name: Download ios xcframework（可选，缺了不阻断）
+        # xcframework 是便利包装，三个裸 .a 才是消费物。assemble job 是
+        # continue-on-error 的，可能没产出 → 这里不能因缺 artifact 而失败。
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: ios-xcframework
+          path: out
+
       - name: Prepare release assets
         run: |
           set -e
           cd out
           ls -la
-          # 覆盖 so 与 dll（Windows 需 MSYS 的 sha256sum，本 job 跑在 ubuntu）
-          sha256sum libquickjs_bridge-*.so quickjs_bridge-*.dll > SHA256SUMS
-          md5sum libquickjs_bridge-*.so quickjs_bridge-*.dll > MD5SUMS
+          # xcframework.zip 是可选产物（assemble job continue-on-error）。
+          # 这里必须用动态清单：硬写不存在的文件名会让 sha256sum 直接失败
+          #（2026-12-04 实锤：Release job 因此红了一次）。
+          assets=$(ls libquickjs_bridge-*.so quickjs_bridge-*.dll \
+                       libquickjs_bridge-ios-*.a quickjs_bridge-ios-xcframework.zip 2>/dev/null || true)
+          if [ -z "$assets" ]; then echo "::error::out/ 无任何产物"; exit 1; fi
+          echo "$assets" | tr ' ' '\n' | grep -v '^$' > /tmp/assets.txt
+          xargs -a /tmp/assets.txt sha256sum > SHA256SUMS
+          xargs -a /tmp/assets.txt md5sum    > MD5SUMS
           {
-            echo "# quickjs_bridge Android 构建"
+            echo "# quickjs_bridge Android + Windows + Linux + iOS 构建"
             echo
             echo "- 构建时间（UTC）：$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "- 提交：\`${GITHUB_SHA}\`"
-            echo "- NDK \`${NDK_VERSION}\` ｜ CMake \`${CMAKE_VERSION}\` ｜ platform \`${ANDROID_PLATFORM}\`"
+            echo "- Android：NDK \`${NDK_VERSION}\` ｜ CMake \`${CMAKE_VERSION}\` ｜ platform \`${ANDROID_PLATFORM}\`"
+            echo "- Windows：MinGW-w64 x64 ｜ Linux：Ubuntu glibc 原生（x64 / arm64）"
+            echo "- iOS：静态库，deployment target 15.0 ｜ device arm64 + sim arm64/x86_64"
             echo "- 引擎：QuickJS + BoringSSL（源码编译，Go 生成）+ lexbor/sqlite3/zlib/wasm3"
             echo
             echo "## 产物"
             echo
-            for f in libquickjs_bridge-*.so quickjs_bridge-*.dll; do
+            while IFS= read -r f; do
               printf -- '- `%s`（%s，sha256 %s…）\n' "$f" "$(du -h "$f" | cut -f1)" "$(sha256sum "$f" | cut -c1-16)"
-            done
+            done < /tmp/assets.txt
             echo
             echo "## 用途"
             echo
             echo 'DsPlayer「QJS 引擎插件」（plugin_qjs）的 so 载体：'
             echo '`libquickjs_bridge-<abi>.so` → `plugin_qjs/app/src/main/jniLibs/<abi>/libquickjs_bridge.so`。'
+            echo
+            echo '**Linux 产物（`libquickjs_bridge-linux-<arch>.so`）**是 glibc 原生构建，'
+            echo '供 DsPlayer 的 `packages/tvbox_native/native/linux/{x64,arm64}/`（CI/开发机测试用），'
+            echo '**不可**放进 Android jniLibs（bionic 与 glibc 的 libm/liblog 依赖不兼容）。'
             echo
             echo '**ABI 契约**：本 so 的导出函数签名（如 `qjs_set_callbacks` 首参 ctx）'
             echo '与 DsPlayer 的 Dart FFI 绑定严格对应，改签名 = 改 ABI ——'
@@ -376,6 +751,8 @@ jobs:
           files: |
             out/libquickjs_bridge-*.so
             out/quickjs_bridge-*.dll
+            out/libquickjs_bridge-ios-*.a
+            out/quickjs_bridge-ios-xcframework.zip
             out/SHA256SUMS
             out/MD5SUMS
             out/BUILD-INFO.md
