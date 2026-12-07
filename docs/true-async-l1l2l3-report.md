@@ -124,3 +124,47 @@
 **测试**
 - 新增：`AsyncFutureSuite` / `MultiSourceConcurrencySuite` / `DestroyRaceSuite`
 - 修改：`SpiderConcurrentSuite`（耗时断言）、`RealHttpPerfSuite`（并发语义）、`RealSourceSuite`/`ProxyServletSuite`/`NanoProxySuite`（外网 NOTE 语义）
+
+---
+
+## 七、生产化精细打磨（第二轮：稳定 + 精简 + 结构紧凑）
+
+在 L1/L2/L3 全绿基线上继续打磨，目标：**生产环境稳定快速、代码精简易懂、全程异步结构紧凑合理**。仅改 Java 编排层，native 与对外行为零变更。
+
+### 7.1 竞态根治：`submitRefTx` × `close()` 悬挂窗口（稳定性）
+
+原 `submitRefTx` 在 `closed` 检查通过后入表；若此刻 `close()` 已并发完成（协调线程已 join 停止、isolate 已释放），该事务入表后再无人 drain，`Future` 永久悬挂——纳秒级窗口但生产环境真实存在。两处加固（双保险）：
+
+1. **提交侧**：入表后立即二次检查 `closed/loopStopping`，关闭态下当场从事务表撤出并 `completeExceptionally`，绝不滞留。
+2. **关闭侧**：`close()` 末尾新增 `failAllRefTx(closedErr)` 兜底，收敛「join 之后才入表」的漏网事务（此时协调线程已停，不会再处理）。
+3. 收敛逻辑抽取为 `failAllRefTx(Throwable)`：协调线程退出与 close 共用，持 `engineLock` 幂等（表已空则无副作用），消除原先两处重复的遍历代码。
+
+### 7.2 精简：统一 Promise 收敛，消除重复（代码易懂）
+
+`settleRefTx`（L3）与 `callAsyncRefInline`（L1）原先各写一遍「取 Promise 结果 → fulfilled 返回值 / rejected 抛带 stack 异常 → 关闭 result 句柄」。抽取 `settledValue(JSPromise)` 统一处理，句柄由方法内 `finally` 关闭，两处直接复用——语义完全一致，杜绝两处各自 close 的重复与泄露风险。
+
+### 7.3 结构紧凑：`drainRefTx` 主流程三段化
+
+把内联的「启动事务」大块抽成 `startRefTx(tx)`，`drainRefTx()` 收敛为清晰的 **启动 → 统一 pump → 收敛** 三段式，单一职责、一眼可读；`continue`→`return` 语义等价。
+
+### 7.4 顺带清理
+
+删除 `RefTx.error` 只写不读的死字段（rejected 错误报告改由 `settledValue` 抛出的异常在统一 catch 中记录 `lastError`，行为不变）。
+
+### 7.5 新增守护测试 `CloseRaceSuite`（15 项）
+
+4 业务线程持续 `submitRefTx` + 独立线程并发 `close()`，重复 12 轮，验证 **所有已接受 Future 在有限时间内确定完成（无悬挂）**、close 幂等；另有批量提交收敛用例。normal / ASAN 双通道全绿。
+
+> 说明：该竞态窗口极窄（纳秒级），压力测试难以稳定复现基线缺陷；测试价值在于守护「无悬挂 Future」不变量、防止未来回归。修复本身基于代码审查的路径分析，属确定性加固。
+
+### 7.6 本轮验证
+
+| 通道 | 套件 | 结果 |
+|---|---|---|
+| normal | AsyncFuture / MultiSource / DestroyRace / CloseRace / AsyncOrchestration / AsyncLifecycle | 10 / 30 / 8 / 15 / 37 / 13 全绿 |
+| normal | DestroyRace / CloseRace / WebApi / FetchConformance（中断点后续跑） | 8 / 15 / 12 / 48 全绿 |
+| ASAN | CloseRaceSuite（并发提交+close） | 15 全绿，无 ASAN 报告、无崩溃 |
+| 压力 | SpiderAdaptLeak 300 轮 | RSS warm=55364 → end=59284 kB，rssCheck=PASS，无泄露 |
+| 并发性能 | MultiSourceConcurrencySuite | 6 源并发 264ms（sum=565ms / max=200ms），加速比保持 |
+
+全量 `build.sh normal` 各套件分片执行结果全部 0 failed；无 hs_err、无 SIGSEGV。本轮改动文件：`QuickJsEngine.java`、`build.sh`（接入 CloseRaceSuite 到 normal/ASAN/LSan）、新增 `tests/CloseRaceSuite.java`、本报告。

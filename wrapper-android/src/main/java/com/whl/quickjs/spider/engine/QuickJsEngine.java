@@ -94,7 +94,6 @@ public final class QuickJsEngine implements Closeable {
         boolean started = false;          // 是否已 evaluate+invoke（仅协调线程在 engineLock 内访问）
         JSPromise promise = null;         // 持有的 Promise JSRef（须在 JS 线程 close）
         boolean promiseClosed = false;
-        JsErrorReport error = null;
 
         RefTx(long token, long ctx, String objExpr, String method,
               java.util.function.Supplier<Object[]> argsSupplier,
@@ -323,6 +322,13 @@ public final class QuickJsEngine implements Closeable {
             pendingFutures.remove(out);
             refTxTable.remove(token);
         });
+        // 关闭竞态：若首次 closed 检查之后 close() 已并发完成（协调线程已停、isolate 已释放），
+        // 此刻入表的事务再无人驱动。立即收敛，杜绝 Future 永久悬挂（幂等，正常路径不受影响）。
+        if (closed.get() || loopStopping.get()) {
+            refTxTable.remove(token);
+            if (!out.isDone()) out.completeExceptionally(new IllegalStateException("engine closed"));
+            return out;
+        }
         ensureAsyncLoop();
         signalResolution(); // 唤醒协调线程：有新事务待启动
         return out;
@@ -359,14 +365,21 @@ public final class QuickJsEngine implements Closeable {
             }
         }
         // 退出前：收敛所有残留事务，杜绝悬挂 Future；逐个释放 Promise JSRef。
-        IllegalStateException closedErr = new IllegalStateException("engine closed");
+        failAllRefTx(new IllegalStateException("engine closed"));
+    }
+
+    /**
+     * 收敛所有在途事务：释放 Promise JSRef + 异常完成未决 Future + 清空事务表。
+     * 协调线程退出与 close() 共用，幂等（二次调用时表已空，无副作用）。
+     */
+    private void failAllRefTx(Throwable cause) {
         synchronized (engineLock) {
             for (RefTx tx : refTxTable.values()) {
                 closePromiseRef(tx);
-                if (!tx.future.isDone()) tx.future.completeExceptionally(closedErr);
+                if (!tx.future.isDone()) tx.future.completeExceptionally(cause);
             }
+            refTxTable.clear();
         }
-        refTxTable.clear();
     }
 
     /**
@@ -376,30 +389,9 @@ public final class QuickJsEngine implements Closeable {
     private void drainRefTx() {
         if (refTxTable.isEmpty()) return;
         boolean[] pumpStatus = new boolean[1];
-        // ① 启动未启动的事务：evaluateRef + invoke → 得到 Promise 并注册（挂起，不等待）
+        // ① 启动所有未启动的事务（各 Promise 挂起，不等待）
         for (RefTx tx : refTxTable.values()) {
-            if (tx.started || tx.ctx == 0) continue;
-            tx.started = true; // 先置位：即便下面失败也只尝试一次，结果由 Future 收敛
-            try {
-                Object[] args = tx.argsSupplier != null ? tx.argsSupplier.get() : new Object[0];
-                try (JSRef objRef = isolate.evaluateRef(tx.ctx, tx.objExpr, "spider-iface.js")) {
-                    if (objRef.typeOf() != JSRef.TYPE_OBJECT) {
-                        tx.future.complete(null);
-                        continue;
-                    }
-                    JSRef ret = objRef.asObject().invoke(tx.method, args);
-                    if (ret.typeOf() == JSRef.TYPE_PROMISE) {
-                        tx.promise = ret.asPromise();
-                    } else {
-                        // 非 Promise（同步方法）：直接收敛并释放
-                        try { tx.future.complete(ret.toJava()); } finally { ret.close(); }
-                    }
-                }
-            } catch (Throwable t) {
-                closePromiseRef(tx);
-                if (lastError == null) lastError = JsErrorReport.from(t);
-                tx.future.completeExceptionally(t);
-            }
+            if (!tx.started && tx.ctx != 0) startRefTx(tx);
         }
         // ② 统一 pump：一次调用覆盖所有 context 的 job（runtime 级 job 队列）
         long minDeadline = Long.MAX_VALUE;
@@ -414,28 +406,39 @@ public final class QuickJsEngine implements Closeable {
         }
     }
 
+    /** 启动单个事务：evaluateRef + invoke → 注册 Promise（挂起）或直接收敛同步返回值。 */
+    private void startRefTx(RefTx tx) {
+        tx.started = true; // 先置位：即便失败也只尝试一次，结果由 Future 收敛
+        try {
+            Object[] args = tx.argsSupplier != null ? tx.argsSupplier.get() : new Object[0];
+            try (JSRef objRef = isolate.evaluateRef(tx.ctx, tx.objExpr, "spider-iface.js")) {
+                if (objRef.typeOf() != JSRef.TYPE_OBJECT) {
+                    tx.future.complete(null);
+                    return;
+                }
+                JSRef ret = objRef.asObject().invoke(tx.method, args);
+                if (ret.typeOf() == JSRef.TYPE_PROMISE) {
+                    tx.promise = ret.asPromise();
+                } else {
+                    // 非 Promise（同步方法）：直接收敛并释放
+                    try { tx.future.complete(ret.toJava()); } finally { ret.close(); }
+                }
+            }
+        } catch (Throwable t) {
+            closePromiseRef(tx);
+            if (lastError == null) lastError = JsErrorReport.from(t);
+            tx.future.completeExceptionally(t);
+        }
+    }
+
     /** 检查单个事务的 Promise 状态并收敛其 Future（持引擎锁调用）。 */
     private void settleRefTx(RefTx tx) {
         try {
-            if (tx.promise != null && !tx.promiseClosed) {
-                int st = tx.promise.state();
-                if (st == JSPromise.FULFILLED || st == JSPromise.REJECTED) {
-                    JSRef v = tx.promise.result();
-                    try {
-                        if (st == JSPromise.REJECTED) {
-                            QuickJSException jsErr = rejectedError(v);
-                            tx.error = JsErrorReport.from(jsErr);
-                            if (lastError == null) lastError = tx.error;
-                            tx.future.completeExceptionally(jsErr);
-                        } else {
-                            tx.future.complete(v.toJava());
-                        }
-                    } finally {
-                        v.close();
-                    }
-                    closePromiseRef(tx);
-                    return;
-                }
+            if (tx.promise != null && !tx.promiseClosed && !tx.promise.isPending()) {
+                // settledValue 统一处理 fulfilled→值 / rejected→带 stack 异常，并保证句柄关闭。
+                tx.future.complete(settledValue(tx.promise));
+                closePromiseRef(tx);
+                return;
             }
         } catch (Throwable t) {
             closePromiseRef(tx);
@@ -447,6 +450,21 @@ public final class QuickJsEngine implements Closeable {
         if (System.nanoTime() >= tx.deadlineNanos) {
             closePromiseRef(tx);
             if (!tx.future.isDone()) tx.future.complete(null);
+        }
+    }
+
+    /**
+     * 从已 settle 的 Promise 取结果：fulfilled→Java 值，rejected→带源码位置的 QuickJSException。
+     * result 句柄由本方法统一关闭，调用方无需再管理，杜绝两处收敛各自 close 的重复与泄露风险。
+     */
+    private static Object settledValue(JSPromise p) {
+        int st = p.state();
+        JSRef v = p.result();
+        try {
+            if (st == JSPromise.REJECTED) throw rejectedError(v);
+            return v.toJava();
+        } finally {
+            v.close();
         }
     }
 
@@ -654,15 +672,8 @@ public final class QuickJsEngine implements Closeable {
                         awaitResolution(genSnapshot, waitMs);
                     } while (System.nanoTime() < deadline && !closed.get());
 
-                    if (p.isRejected()) {
-                        JSRef reason = p.result();
-                        try { throw rejectedError(reason); }
-                        finally { reason.close(); }
-                    }
                     if (p.isPending()) return null; /* 超时：按旧链路语义返回 null */
-                    JSRef v = p.result();
-                    try { return v.toJava(); }
-                    finally { v.close(); }
+                    return settledValue(p); /* fulfilled→值 / rejected→带 stack 异常，句柄统一关闭 */
                 }
                 return ret.toJava();
             } finally {
@@ -743,6 +754,9 @@ public final class QuickJsEngine implements Closeable {
             // 被丢弃任务的 Runnable 内部 out 也已在 pendingFutures 中被处理（若已提交）。
             neverStarted.clear();
         }
+        // ④b 收敛竞态窗口内的 RefTx：submitRefTx 可能在 ⓪ join 之后才入表，
+        //    此时协调线程已停、不会再 drain；这里兜底异常完成，杜绝悬挂。
+        failAllRefTx(closedErr);
         // ⑤ 此刻已无任务持有 isolate，安全释放 runtime，杜绝 UAF。
         isolate.close();
     }
