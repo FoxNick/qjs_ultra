@@ -478,12 +478,18 @@ async function fetch(input, init) {
 
   // 请求唯一 id（gen 防竞态 + 预留硬取消钩子）
   var reqId = ++__fetchSeq;
+  // redirect 语义下推：标准 'follow'/'error'/'manual' → 底层 _http 的 redirect 数字开关
+  //（Connect.isRedirect: 缺省/1=跟随，0=不跟随）。'error'/'manual' 都要求不自动跟随，
+  // 3xx 原样返回由调用方处理（标准 manual 需读 location，error 需转网络错误；底层同用 no-follow）。
+  var redirectMode = init.redirect !== undefined ? String(init.redirect)
+    : ((input && input.redirect) ? String(input.redirect) : 'follow');
   var opts = {
     method: method,
     headers: headerObj,
     timeout: init.timeout === undefined ? 10000 : (init.timeout | 0),
     buffer: 1,          // 关键：拿原始字节，JS 层自行解码
     promise: true,      // 恒异步
+    redirect: (redirectMode === 'error' || redirectMode === 'manual') ? 0 : 1,
     __fetchId: reqId
   };
   if (bodyText !== null && bodyText !== undefined) opts.body = bodyText;
@@ -515,8 +521,18 @@ async function fetch(input, init) {
   if (signal && signal.aborted)
     throw (signal.reason || new DOMException('This operation was aborted', 'AbortError'));
 
+  // 网络失败/超时：底层 _http 保留原版 req 语义（连接失败以 status:'' 的 error Map 上报，
+  // 供真源读 res.content 降级）。标准 Fetch 要求网络层失败 reject TypeError("Failed to fetch")；
+  // 若直接构造 status=0 的 Response 会触发构造器 status 范围校验 → RangeError，违反标准。
+  // 因此在 Fetch 对象模型层把 error Map 归一为 TypeError，既不改 Java 原版链路，又对齐标准。
+  if (!respMap || respMap.status === '' || respMap.code === ''
+      || (respMap.ok === false && respMap.error)) {
+    var detail = respMap && respMap.error ? ': ' + respMap.error : '';
+    throw new TypeError('Failed to fetch' + detail);
+  }
+
   // 响应 Map → Response
-  var status = respMap && respMap.status !== undefined && respMap.status !== '' ? (respMap.status | 0) : 0;
+  var status = respMap && respMap.status !== undefined ? (respMap.status | 0) : 0;
   var content = respMap && respMap.content !== undefined ? respMap.content : '';
   var bytes = Array.isArray(content) ? Uint8Array.from(content)
     : (content instanceof Uint8Array ? content : new TextEncoder().encode(String(content || '')));

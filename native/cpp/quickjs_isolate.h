@@ -2069,6 +2069,24 @@ private:
                 JS_FreeCString(ctx, key);
             }
             JS_FreePropertyEnum(ctx, props, n);
+            /* Error 的 name/message/stack 是 non-enumerable，上面的 ENUM_ONLY 遍历拿不到，
+               导致 rejected Promise reason.toJava() 变成空 Map、错误信息退化为 "async rejected"。
+               这里对 Error 显式补读这三个标准字段（JS_GetPropertyStr 不受 enumerable 限制），
+               复用递归转换保证 UTF-8/emoji/内嵌 \0 安全，与 getJSException 的提取语义一致。 */
+            if (map && JS_IsError(ctx, v)) {
+                static const char *kErrFields[] = {"name", "message", "stack"};
+                for (int ki = 0; ki < 3; ++ki) {
+                    JSValue ev = JS_GetPropertyStr(ctx, v, kErrFields[ki]);
+                    if (!JS_IsUndefined(ev) && !JS_IsNull(ev)) {
+                        jobject jv = jsValueToJava(env, ctx, ev, depth + 1);
+                        jstring jk = qjsasync::jsUtf8ToJString(env, kErrFields[ki]);
+                        if (jk && jv) env->CallObjectMethod(map, put, jk, jv);
+                        if (jk) env->DeleteLocalRef(jk);
+                        if (jv) env->DeleteLocalRef(jv);
+                    }
+                    JS_FreeValue(ctx, ev);
+                }
+            }
             if (env->ExceptionCheck()) { env->ExceptionClear(); env->DeleteLocalRef(map); return nullptr; }
             return map;
         }

@@ -168,3 +168,64 @@
 | 并发性能 | MultiSourceConcurrencySuite | 6 源并发 264ms（sum=565ms / max=200ms），加速比保持 |
 
 全量 `build.sh normal` 各套件分片执行结果全部 0 failed；无 hs_err、无 SIGSEGV。本轮改动文件：`QuickJsEngine.java`、`build.sh`（接入 CloseRaceSuite 到 normal/ASAN/LSan）、新增 `tests/CloseRaceSuite.java`、本报告。
+
+---
+
+## 8. 生产环境异步安全性 + `_http` 对标准 Fetch 底层支持审计
+
+本轮聚焦两件事：**(A) 并发/超时/等待/错误路径分发的安全性压测与根治**；**(B) 注入的 `_http` 对标准 Fetch 底层支持是否全面**。全程 TDD（先写探针暴露问题 → 修复 → normal/ASAN 双通道验证）。
+
+### 8.1 发现的真实缺陷（3 个）
+
+**缺陷 1：网络失败/超时被错误分发为 `RangeError`，违反标准 Fetch 语义（严重）**
+
+链路：`Connect.requestAsync` 在网络失败（连接拒绝/超时）时走 `out.complete(error Map)`（正常完成，status=""）→ `Global._http` 的 `whenComplete` 收到 `err==null` 走 `pp.resolveObject(errorMap)` → webapi.js 把 `status=""` 归一为 `0` → `new Response(status:0, type:'default')` 触发构造器范围校验抛 `RangeError`。
+
+标准 Fetch 要求网络层失败必须 reject `TypeError: Failed to fetch`。**修复**：在 webapi.js Fetch 对象模型层识别 error Map（`status==='' || code==='' || ok===false && error`）归一为 `TypeError`。不改 Java 层——`_http` 的 error Map 语义是原版 req 链路（真源读 `res.content` 降级）依赖的，不能动。
+
+**缺陷 2：rejected Promise 的 Error message/stack 丢失，退化为通用 `async rejected`（严重）**
+
+链路：JS `throw new Error('BOOM')` → rejected Promise → `settledValue`→`rejectedError`→`reason.toJava()`。native `jsValueToJava` 对 Error 走普通 Object 分支，`JS_GetOwnPropertyNames(...JS_GPN_ENUM_ONLY)` 只枚举可枚举属性，而 Error 的 `message`/`stack` 是 **non-enumerable** → 转成空 HashMap → `rejectedError` 拿不到 message，业务错误与堆栈全部丢失。
+
+**修复**：native `jsValueToJava` 的 Object 分支对 `JS_IsError` 显式 `JS_GetPropertyStr(name/message/stack)`（绕过 enumerable 限制），复用递归转换保证 UTF-8 安全，与 `getJSException` 提取语义一致。这是 native 改动，normal + ASAN 双 so 已重编验证。
+
+**缺陷 3：`redirect:'error'/'manual'` 声明了却未下推底层（中等）**
+
+webapi.js 的 Request/fetch 声明了 `redirect` 选项，但组装底层 opts 时未传递，`_http` 恒按默认跟随 3xx。底层 `Connect.isRedirect` 其实已支持数字开关（缺省/1 跟随、0 不跟随）。**修复**：fetch 把标准 `redirect` 字符串映射为 `opts.redirect = ('error'|'manual') ? 0 : 1`，manual/error 不再自动跟随。
+
+### 8.2 安全性压测覆盖（新增 2 个测试套件）
+
+**`FetchErrorPathSuite`（10 项）** —— HTTP/Fetch 错误路径与底层能力：
+网络失败 reject TypeError、请求超时 reject TypeError、超时后请求隔离、abort 自定义 reason 原样透传、abort 后迟到响应不串、4xx/5xx 仍 resolve 且 ok=false、二进制 body 字节保真、set-cookie 解析、redirect manual 不跟随、6 并发 fetch 结果不串。
+
+**`AsyncErrorPathSuite`（15 项）** —— L3 事务层混合错误路径：
+ok/reject/slow-timeout/abort 四类事务同批并发，验证各自 Future 确定完成（无悬挂）、错误隔离不串数据、reject 异常含业务 message、超时后延迟响应不污染同 ctx 新事务、abort reason 透传、20 轮三态混合压力无悬挂无错值、在途销毁事务异常收敛、关闭幂等。
+
+核心不变量：**不泄露、不崩溃、不串数据、无悬挂、销毁可靠** 全部成立。
+
+### 8.3 `_http` 对标准 Fetch 底层支持总评
+
+| 维度 | 支持 | 说明 |
+|---|---|---|
+| Promise 恒异步 | ✅ | `promise:true` → PendingPromise，后台 enqueue 跨线程 resolve/reject |
+| 二进制字节保真 | ✅ | `buffer:1` → 0-255 数组 → `Uint8Array.from`，不丢字节 |
+| HTTP 4xx/5xx | ✅ | resolve 且 ok=false，符合标准 |
+| 网络失败/超时 | ✅（本轮修复）| 归一为 TypeError: Failed to fetch |
+| abort 软取消 | ✅ | `__abortRace` 立即 reject，reason 透传；gen 防迟到响应串数据 |
+| redirect | ✅（本轮修复）| follow 跟随 / error·manual 不跟随 |
+| 二进制 POST body | ✅ | Uint8Array/ArrayBuffer → byte[] → RequestBody |
+| 多值 set-cookie | ⚠️ 部分 | 底层以 `;` 合并为单值，`getSetCookie()` 拿不到独立多条（HttpServer 单值来源限制，真实场景需 Java 层放 List）|
+| 流式 body（`Response.body`）| ⚠️ MVP | `body` getter 返回 null，text/json/arrayBuffer 全量消费；标准流式读取未实现 |
+| 硬取消底层连接 | ⚠️ 预留 | `__webapiCancelFetch` 钩子已留，宿主未注入时为软取消（丢弃结果，连接继续）|
+
+结论：核心语义（异步/字节/状态/错误/abort/redirect/二进制 body）**全面支持**；流式读取、多值 set-cookie 独立化、硬取消属高阶增强，当前为可控降级，不影响主链路。
+
+### 8.4 本轮验证
+
+| 通道 | 套件 | 结果 |
+|---|---|---|
+| normal | FetchErrorPath（10）/ AsyncErrorPath（15）| 全绿 |
+| ASAN | FetchErrorPath / AsyncErrorPath / JsErrorSuite | 10 / 15 / 34 全绿，无 ASAN 报告、无崩溃 |
+| normal 回归 | ApiConsistency / SpiderAdapt / AsyncOrchestration / AsyncLifecycle / AsyncDeadline / FetchConformance / WebApi | 全绿（见下）|
+
+改动文件：`webapi.js`（Fetch 错误归一 + redirect 下推）、`quickjs_isolate.h`（Error→Java 补字段）、`build.sh`（接入 2 新测试到 normal/ASAN）、新增 `FetchErrorPathSuite.java` / `AsyncErrorPathSuite.java`、本报告，以及重编的 normal/ASAN `libqjsiso.so`。
