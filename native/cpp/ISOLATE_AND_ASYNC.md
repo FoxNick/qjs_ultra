@@ -1,5 +1,10 @@
 # 父子上下文（isolate）与事件循环真异步改造
 
+> **历史文档**：本文记录早期 C/Java 层异步改造（含已删除的 `hasPendingJobs` 提示位、
+> 旧 `QuickJSWrapper` 类名），部分 API 已演进。当前权威说明见
+> `docs/true-async-l1l2l3-report.md`（L1/L2/L3 真异步内核）与
+> `docs/app-integration-guide.md`（App 对接）。
+
 参考 nordstjernen-web 的 realm 模型（一个 JSRuntime + 主 realm + 子 realm，
 事件循环 tick 驱动 `JS_ExecutePendingJob`），对 qjs_ultra 的 C 业务层与 Java
 业务层做了**增量、非破坏性**改造。原有 `evaluate`/`call` 等同步 API 完全保留。
@@ -20,7 +25,7 @@
 | 文件 | 作用 |
 |---|---|
 | `quickjs_isolate.h` | `QuickJSIsolate`：一个 JSRuntime + 主 Context + 子 Context 集合；`JS_SetContextOpaque` 关联各自 `IsolateContext` 元数据（解决 runtime opaque 单绑定）；`pumpJobs()` 事件循环单步 |
-| `quickjs_isolate_jni.cpp` | JNI 桥：`nativeCreate` / `nativeCreateSubContext` / `nativePumpJobs` / `nativeEvaluateAsync` / `nativeHasPendingJobs` / `nativeDestroy`；IsolateTable 句柄表 |
+| `quickjs_isolate_jni.cpp` | JNI 桥：`nativeCreate` / `nativeCreateSubContext` / `nativePumpJobs` / `nativeEvaluateAsync` / `nativeDestroy`；IsolateTable 句柄表 |
 | `wrapper-android/src/main/CMakeLists.txt` | 将 `quickjs_isolate_jni.cpp` 纳入 `jni_src` |
 
 关键点：
