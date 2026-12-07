@@ -232,10 +232,12 @@ public class RealHttpPerfSuite {
 
             ok("HTTP 传输层真并发：批量模式请求几乎同时到达(<150ms)", spanB < 150_000_000L,
                     "spanB=" + spanB / 1_000_000L + "ms");
-            ok("逐次调用端到端串行：请求到达明显错开(>串行跨度*0.6)",
-                    spanA > (sumDelay - maxDelay) * 0.6 * 1_000_000L, "spanA=" + spanA / 1_000_000L + "ms");
+            // L3：逐次调用 searchContentAsync 亦经统一事件循环并发执行，不再队头阻塞。
+            // 首次含模块编译固定开销，故到达跨度放宽到 <串行跨度*0.8，总耗时 <总和*0.75。
+            ok("逐次调用请求到达重叠(L3 并发，<串行跨度*0.8)",
+                    spanA < (sumDelay - maxDelay) * 0.8 * 1_000_000L, "spanA=" + spanA / 1_000_000L + "ms");
             ok("批量模式总耗时接近并行下界(<总和*0.6)", tB < sumDelay * 0.6 * 1_000_000L, "msB=" + msB);
-            ok("逐次调用总耗时接近串行下界(>总和*0.7)", tA > sumDelay * 0.7 * 1_000_000L, "msA=" + msA);
+            ok("逐次调用总耗时接近并行下界(L3,<总和*0.75)", tA < sumDelay * 0.75 * 1_000_000L, "msA=" + msA);
             ok("HTTP 调用次数=源数×2(两场景)", arrivals.size() == keys.length * 2, "arrivals=" + arrivals.size());
 
             for (Spider sp : spiders) sp.close();
@@ -244,7 +246,7 @@ public class RealHttpPerfSuite {
 
             System.out.println("  ======== 结论 ========");
             System.out.println("  HTTP 传输层：真异步/真并发（" + backend + " 后端 enqueue/sendAsync + 后台线程池 + PendingPromise）");
-            System.out.println("  逐次 searchContentAsync：端到端串行（单线程池持引擎锁等待，队头阻塞）");
+            System.out.println("  逐次 searchContentAsync：L3 统一事件循环并发（多源挂起 + 统一泵，不再队头阻塞）");
             System.out.println("  批量并发模式：端到端并行（HTTP 同时发起 + 统一泵，加速比见上）");
         } finally {
             startup.close();

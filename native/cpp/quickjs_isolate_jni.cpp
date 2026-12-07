@@ -126,7 +126,7 @@ Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativeCreateSubContext(
     if (!iso) { badHandle(env, "invalid isolate handle"); return 0; }
     IsolateCallGuard guard(iso);
     if (!guard.engaged()) { badHandle(env, "isolate is being destroyed"); return 0; }
-    JSContext *child = iso->createSubContext();
+    JSContext *child = iso->createSubContextSafe();
     if (!child) { qjsasync::throwRuntime(env, "failed to create sub context"); return 0; }
     return reinterpret_cast<jlong>(child);
     JNI_CATCH_RET(0)

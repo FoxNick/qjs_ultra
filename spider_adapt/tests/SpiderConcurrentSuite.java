@@ -56,6 +56,9 @@ public class SpiderConcurrentSuite {
              + "};}\n";
     }
 
+    static int sum(int[] a) { int s = 0; for (int x : a) s += x; return s; }
+    static int max(int[] a) { int m = 0; for (int x : a) m = Math.max(m, x); return m; }
+
     static Map<String, Object> json(String s) {
         if (s == null) return null;
         try { return GSON.fromJson(s, Map.class); } catch (Throwable t) { return null; }
@@ -93,6 +96,7 @@ public class SpiderConcurrentSuite {
             for (String key : keys) spiders.add(startup.spider("spider_" + key, "assets://tests/conc_" + key + ".js"));
 
             ExecutorService callers = Executors.newFixedThreadPool(keys.length);
+            long tA0 = System.nanoTime();
             for (int round = 0; round < rounds; round++) {
                 final String kwTag = "kw" + round + "_";
                 List<Future<String>> futs = new ArrayList<>();
@@ -114,6 +118,9 @@ public class SpiderConcurrentSuite {
                 }
             }
             callers.shutdownNow();
+            long tAms = (System.nanoTime() - tA0) / 1_000_000L;
+            System.out.println("  [计时] 场景A 多源并发总耗时=" + tAms + "ms (串行理论和="
+                    + (int)(sum(delayArr) * rounds) + "ms, 并发理论max=" + (max(delayArr) * rounds) + "ms)");
             eq("A HTTP 调用次数=源数量×轮次", keys.length * rounds, backend.calls());
 
             /* ---------- 场景 B：多 context 同时挂起，HTTP 乱序完成，验证按 ctx 分发 ---------- */

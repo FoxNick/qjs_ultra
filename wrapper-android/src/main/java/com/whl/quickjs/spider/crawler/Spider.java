@@ -108,22 +108,17 @@ public final class Spider implements AutoCloseable {
      * 释放。RawJs（drpy init 原始 JS 表达式）在锁内先 evaluateRef 求值再作实参直传。
      */
     private CompletableFuture<Object> call(String func, Object... args) {
-        CompletableFuture<Object> out = new CompletableFuture<>();
-        if (closed.get()) { out.complete(null); return out; }
+        if (closed.get()) {
+            CompletableFuture<Object> done = new CompletableFuture<>();
+            done.complete(null);
+            return done;
+        }
         String safe = SpiderUtils.sanitizeFuncName(func);
-        engine.execute(() -> {
-            synchronized (engine.lock()) {
-                try {
-                    Object[] cooked = cookArgs(args); /* RawJs → Java 值 */
-                    out.complete(engine.callAsyncRefInline(ctx,
-                            "globalThis.__JS_SPIDER__", safe, cooked));
-                } catch (Throwable t) {
-                    // callAsyncRefInline 内已记录带源码位置的 lastError，这里原样上抛。
-                    out.completeExceptionally(t);
-                }
-            }
-        });
-        return out;
+        // L3：非阻塞提交到引擎统一事件循环。argsSupplier 在协调线程的引擎锁内执行，
+        // 保证 RawJs 求值（evaluateRef）与 invoke 在同一 JS 线程、同一串行域内完成。
+        // 多个源的调用因此可同时挂起、统一 pump、按各自 Promise 收敛——真正并发。
+        return engine.submitRefTx(ctx, "globalThis.__JS_SPIDER__", safe,
+                () -> cookArgs(args), QuickJsEngine.DEFAULT_ASYNC_TIMEOUT_MS);
     }
 
     /** 把实参里的 RawJs（原始 JS 表达式）在锁内求值为 Java 值，其余原样直传。 */

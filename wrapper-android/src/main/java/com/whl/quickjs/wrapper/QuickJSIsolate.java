@@ -106,6 +106,17 @@ public final class QuickJSIsolate implements Closeable {
     private long nativeHandle;
     private volatile boolean closed = false;
 
+    /**
+     * 异步结果入队后的唤醒回调（L2 条件唤醒）：由 QuickJsEngine 注入。
+     * resolvePending/resolvePendingObject 在 worker 线程把结果交到 native 队列后调用，
+     * 唤醒正在等待的事件循环线程，替代固定 sleep(1ms) 忙轮询。
+     * 仅作信号，不持有引擎锁，避免与 pump 线程死锁。
+     */
+    private volatile Runnable resolutionNotifier;
+
+    /** 注入 resolution 唤醒器（引擎构造时设置一次）。 */
+    public void setResolutionNotifier(Runnable notifier) { this.resolutionNotifier = notifier; }
+
     /** 主 context（父 realm）句柄，生命周期与 isolate 一致。 */
     private final long mainContext;
 
@@ -1022,12 +1033,22 @@ public final class QuickJSIsolate implements Closeable {
         long h = nativeHandle;
         if (h == 0) return; /* 已关闭，静默忽略 */
         nativeResolvePending(h, handle, kind, b, d, text);
+        signalResolution();
     }
 
     private void resolvePendingObject(long handle, Object value) {
         long h = nativeHandle;
         if (h == 0) return; /* 已关闭，静默忽略 */
         nativeResolvePendingObject(h, handle, value);
+        signalResolution();
+    }
+
+    /** 通知事件循环：有新异步结果已入队，可唤醒泵送线程。 */
+    private void signalResolution() {
+        Runnable n = resolutionNotifier;
+        if (n != null) {
+            try { n.run(); } catch (Throwable ignored) { /* 唤醒失败不应影响结果投递 */ }
+        }
     }
 
     /**

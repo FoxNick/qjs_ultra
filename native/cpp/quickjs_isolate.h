@@ -287,6 +287,16 @@ public:
         return child;
     }
 
+    /* 创建子 context 的安全入口：先持 execMutex_ 再进 createSubContext。
+       JS_NewContext(rt_) 会读写 runtime 全局共享状态（atom/class 表、内存池等），
+       必须与正在 execMutex_ 内 pump/JS 执行的线程严格串行，否则并发创建子 context
+       时两个线程同时操作 runtime → __js_malloc 堆破坏 → SIGSEGV。
+       锁序 exec → ctx，与 destroySubContextSafe / 句柄操作一致，不反转。 */
+    JSContext *createSubContextSafe() {
+        std::lock_guard<std::recursive_mutex> exec(execMutex_);
+        return createSubContext();
+    }
+
     /* 单独销毁子 context（主 context 不可单独销毁）。
        返回 true 表示销毁；false 表示句柄非法或是主 context。 */
     bool destroySubContext(JSContext *ctx) {
