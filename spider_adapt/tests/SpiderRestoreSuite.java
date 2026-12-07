@@ -73,7 +73,7 @@ public class SpiderRestoreSuite {
             eq("gbkDecode 解码 GBK 字节", "你好", gbk);
 
             /* ---- batchFetch：走 Java 端本地代理接口（Proxy.getPort()/bf → 本 server，返回 list 直通） ---- */
-            Object bf = engine.callAsync(ctx,
+            Object bf = L3TestBridge.call(engine, ctx,
                     "var r=batchFetch({url:'" + backend.base() + "/bf'}); globalThis.__bf=JSON.stringify(r); r;",
                     "bf.js", 128);
             Object bfStr = engine.isolate().getProperty(ctx, "__bf");

@@ -139,16 +139,7 @@ public class HttpMethodSuite {
     }
 
     static Object callJS(QuickJsEngine engine, Spider sp, String fn, String args) throws Exception {
-        CompletableFuture<Object> f = new CompletableFuture<>();
-        engine.execute(() -> {
-            synchronized (engine.lock()) {
-                try {
-                    Object v = engine.callAsyncInline(sp.contextHandle(),
-                            "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 5000);
-                    f.complete(v);
-                } catch (Throwable t) { f.completeExceptionally(t); }
-            }
-        });
-        return f.get(10, TimeUnit.SECONDS);
+        return L3TestBridge.call(engine, sp.contextHandle(),
+                "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 5000);
     }
 }

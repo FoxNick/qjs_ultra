@@ -278,3 +278,51 @@ ASAN 判定 `heap-use-after-free`（`si_addr=-7`，读野指针 `s->locale`）�
 | normal 全量回归 | ApiConsistency 16 / SpiderAdapt 21 / HttpMethod 29 / HttpConfig 16 / WebApi 12 / FetchConformance 48 / FetchErrorPath 10 / AsyncErrorPath 15 / AsyncOrchestration 37 / AsyncLifecycle 13 | 全 0 fail，扩展类无副作用 |
 
 改动文件：`qjs_native.h`（class ID 偏移 64→256 + 约束注释）、`build.sh`（接入 RequestScenarioSuite 到 normal/ASAN）、新增 `RequestScenarioSuite.java`、本报告，以及重编的 `libqjs_engine.a` 与 normal/ASAN `libqjsiso.so`（so 为 gitignore 构建产物，不入库）。
+
+---
+
+## 10. L1 全量清理：统一到 L3 单一异步入口
+
+### 10.1 动机与结论
+
+此前引擎并存两套异步执行路径：L3（`submitRefTx` 句柄式，真并发）与 L1（`submitFuture`/`callAsyncInline` 等，单线程池 + 引擎锁串行）。生产主链 `Spider.call()` 早已 100% 走 L3，L1 在生产运行时是死代码，仅测试/诊断在用。两套路径带来重复收敛逻辑、双份 close 竞态面与 API 认知负担。
+
+本轮**彻底删除 L1**，全部异步调用统一到 L3 的单一事件循环。
+
+### 10.2 关键设计：L3 承接 body 求值能力
+
+L1 中唯一无法被句柄式 `submitRefTx` 直接替代的是 `callAsyncInline` 的「任意 body 字符串求值」能力（测试/JS 错误诊断用：`throw new Error`、`__spider_ret = await ...`、`while(true){}` 死循环等）。方案：扩展 L3 事务表 `RefTx` 支持第二种形态——**body 式**：
+
+- 新增 `submitBodyTx(ctx, body, tag, timeout)`：body 包成 `async IIFE`，`return globalThis.__spider_ret` 作 fulfilled 值，`throw` 走 rejected；与 `callAsyncInline` 语义完全等价。
+- `startRefTx` 按 `tx.body != null` 分支：body 式 `evaluateRef(async IIFE)` 直接得 Promise；句柄式保持 `evaluateRef(objExpr)+invoke`。两者后续由 `drainRefTx` 统一 pump、`settleRefTx` 统一收敛。
+- 抽出公共 `enqueueRefTx(tx)`：登记事务 + Future 追踪 + 关闭竞态收敛 + 唤醒协调线程，`submitRefTx`/`submitBodyTx` 共用，杜绝两处悬挂差异。
+- body 式保留 eval 超时兜底（`setEvaluationTimeout`），`while(true){}` 同步死循环仍在 deadline 处中断。
+
+### 10.3 三处语义对齐（关键修复）
+
+删除 L1 后暴露 3 个语义差异，逐一修复，确保断言与原 `callAsyncInline` 完全一致：
+
+1. **`asPromise()` 是同一句柄**：`(JSPromise) this`，不可再 `close ret`（否则 UAF）；promise 由 `closePromiseRef` 在收敛时统一关闭。
+2. **`lastError` 语义**：L3 原用 `if (lastError == null)` 守卫（并发多源保留首个错误）。body 式诊断事务需与原 `callAsyncInline` 一致——每次事务入口清空、错误无条件覆盖，保证 `lastError` 反映「本次」调用。抽出 `recordTxError(tx,t)`：body 式覆盖，句柄式保持守卫。
+3. **rejected name 解析**：`rejectedError` 原只拼 `msg\nstack`，`JsErrorReport.from` 解析不出 name（退化为 `JsError`）。补读 reason Map 的 `name`，按协议二拼成 `name: msg\nstack`，与 native 直抛格式一致，`TypeError`/`RangeError` 名前正确还原。
+
+### 10.4 清理清单
+
+**删除（`QuickJsEngine.java`）**：`submitFuture`、`callAsyncFuture`、`callAsyncRefFuture`、`callAsync`（2 重载）、`callAsyncInline`（3 重载）、`callAsyncRef`、`submitAsync`、`callAsyncRefInline`，及死字段 `TRANSACTION_SEQ`、`Supplier` import。
+
+**保留**：L3 事务表 + `spider-async-loop` 协调线程、L2 条件唤醒、`executor`（仅 `setTimeout`/`scheduleLocked` 用）、`settledValue`/`rejectedError`、`DEFAULT_*` 常量。
+
+**测试改造**：新增 `L3TestBridge`（`submitBodyTx().get()` + 解包 `ExecutionException`，使 `expectJsError` 的 `QuickJSException` 断言不变）；10 个套件的 `callAsyncInline/callAsync` 调用点改走 L3（HttpConfig/HttpMethod/WebApi/FetchErrorPath/RequestScenario/SpiderRestore/JsError/JsErrorProbe/JsCrashProbe/AsyncOrchestration）；`AsyncFutureSuite` 改写为验证 `submitBodyTx` 的非阻塞/并发/close 收敛。
+
+### 10.5 验证
+
+| 通道 | 套件 | 结果 |
+|---|---|---|
+| normal | JsErrorSuite | 34/34（含 name=TypeError、位置解析、栈溢出不崩溃）|
+| normal | AsyncOrchestration / AsyncFuture / HttpConfig / HttpMethod / FetchErrorPath / WebApi / RequestScenario / SpiderRestore | 37 / 10 / 16 / 29 / 10 / 12 / 38 / 10，全 0 fail |
+| normal | MultiSourceConcurrency / DestroyRace / CloseRace / AsyncErrorPath / SpiderConcurrent / ApiConsistency / AsyncLifecycle | 30 / 8 / 15 / 15 / 33 / 16 / 13，全 0 fail |
+| ASAN | body 式错误路径 + 异步入口（JsError/AsyncFuture/AsyncErrorPath/AsyncOrchestration）| 全 0 fail，无 ASAN 报告、无崩溃 |
+
+`build.sh` 已接入 `L3TestBridge.java` 到统一编译段。改动仅 Java 编排层 + 测试，native 与对外业务行为零变更。
+
+改动文件：`QuickJsEngine.java`、`build.sh`、`docs/true-async-l1l2l3-report.md`、新增 `tests/L3TestBridge.java`，以及改写的 11 个测试套件。

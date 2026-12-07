@@ -65,22 +65,22 @@ public class JsErrorProbe {
             });
 
             System.out.println("===== B. 异步求值层（isolate.evaluateAsync + pump） =====");
-            probe("B1 async 顶层语法错误", () -> e.callAsync(ctx,
+            probe("B1 async 顶层语法错误", () -> L3TestBridge.call(e, ctx,
                     "var x = ;", "async-syntax", 1500));
-            probe("B2 async 顶层 throw", () -> e.callAsync(ctx,
+            probe("B2 async 顶层 throw", () -> L3TestBridge.call(e, ctx,
                     "throw new Error('BOOM-B2');", "async-throw", 1500));
-            probe("B3 async 内 await rejected", () -> e.callAsync(ctx,
+            probe("B3 async 内 await rejected", () -> L3TestBridge.call(e, ctx,
                     "await Promise.reject(new Error('BOOM-B3')); globalThis.__spider_ret='after';", "async-reject", 1500));
 
             System.out.println("===== C. 业务事务层（callAsyncInline 包 async function） =====");
-            probe("C1 body 同步 throw", () -> e.callAsyncInline(ctx,
-                    "throw new Error('BOOM-C1');", "inline-throw", 1500, 1));
-            probe("C2 body await rejected", () -> e.callAsyncInline(ctx,
-                    "await Promise.reject(new Error('BOOM-C2')); globalThis.__spider_ret='after';", "inline-reject", 1500, 1));
-            probe("C3 body 调不存在函数", () -> e.callAsyncInline(ctx,
-                    "globalThis.__spider_ret = globalThis.__NO_SUCH_FN__();", "inline-undef", 1500, 1));
-            probe("C4 body 置 ret 后抛错", () -> e.callAsyncInline(ctx,
-                    "globalThis.__spider_ret='SET'; throw new Error('BOOM-C4');", "inline-ret-then-throw", 1500, 1));
+            probe("C1 body 同步 throw", () -> L3TestBridge.call(e, ctx,
+                    "throw new Error('BOOM-C1');", "inline-throw", 1500));
+            probe("C2 body await rejected", () -> L3TestBridge.call(e, ctx,
+                    "await Promise.reject(new Error('BOOM-C2')); globalThis.__spider_ret='after';", "inline-reject", 1500));
+            probe("C3 body 调不存在函数", () -> L3TestBridge.call(e, ctx,
+                    "globalThis.__spider_ret = globalThis.__NO_SUCH_FN__();", "inline-undef", 1500));
+            probe("C4 body 置 ret 后抛错", () -> L3TestBridge.call(e, ctx,
+                    "globalThis.__spider_ret='SET'; throw new Error('BOOM-C4');", "inline-ret-then-throw", 1500));
 
             System.out.println("===== D. Spider 接口层（业务函数抛错） =====");
             Startup st2 = new Startup();

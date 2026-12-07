@@ -72,15 +72,15 @@ public class JsErrorSuite {
 
             // ---------- B. 异步事务层（callAsyncInline）----------
             System.out.println("-- B. 异步事务层 --");
-            expectJsError("B1 顶层 throw", () -> e.callAsyncInline(ctx, "throw new Error('BOOM-B1');", "b1_throw", 1500, 1));
-            expectJsError("B2 await rejected", () -> e.callAsyncInline(ctx,
-                    "await Promise.reject(new Error('BOOM-B2')); globalThis.__spider_ret='after';", "b2_reject", 1500, 1));
-            expectJsError("B3 调不存在函数", () -> e.callAsyncInline(ctx,
-                    "globalThis.__spider_ret = globalThis.__NO_SUCH_FN__();", "b3_undef", 1500, 1));
+            expectJsError("B1 顶层 throw", () -> L3TestBridge.call(e, ctx, "throw new Error('BOOM-B1');", "b1_throw", 1500));
+            expectJsError("B2 await rejected", () -> L3TestBridge.call(e, ctx,
+                    "await Promise.reject(new Error('BOOM-B2')); globalThis.__spider_ret='after';", "b2_reject", 1500));
+            expectJsError("B3 调不存在函数", () -> L3TestBridge.call(e, ctx,
+                    "globalThis.__spider_ret = globalThis.__NO_SUCH_FN__();", "b3_undef", 1500));
             // throw 字符串/数字等非 Error 值：native 用 JS_ToCString 取文本，本就无 stack，
             // 属 JS 语义（非缺陷）；只断言不崩溃、被识别为 JS 错误。
             try {
-                e.callAsyncInline(ctx, "throw 'plain string error';", "b4_string", 1500, 1);
+                L3TestBridge.call(e, ctx, "throw 'plain string error';", "b4_string", 1500);
                 ok("B4 throw 非 Error 对象", false, "未抛异常");
             } catch (QuickJSException qe) {
                 ok("B4 throw 非 Error 对象", qe.isJSError() && String.valueOf(qe.getMessage()).contains("plain string error"),
@@ -92,7 +92,7 @@ public class JsErrorSuite {
             // ---------- C. 结构化报告（JsErrorReport）----------
             System.out.println("-- C. 结构化报告 --");
             QuickJSException ce = expectJsError("C1 触发异常供解析", () ->
-                    e.callAsyncInline(ctx, "throw new TypeError('位置解析测试');", "c1_report", 1500, 1));
+                    L3TestBridge.call(e, ctx, "throw new TypeError('位置解析测试');", "c1_report", 1500));
             JsErrorReport rep = e.lastError();
             ok("C2 lastError 非空", rep != null, "rep=" + rep);
             if (rep != null) {
@@ -105,7 +105,7 @@ public class JsErrorSuite {
                 ok("C9 isJSError", rep.jsError, "jsError=" + rep.jsError);
             }
             // 解包：从 CompletableFuture 包装的异常中仍能提取报告
-            try { e.callAsync(ctx, "throw new RangeError('wrapped');", "c10_wrap", 1500); }
+            try { L3TestBridge.call(e, ctx, "throw new RangeError('wrapped');", "c10_wrap", 1500); }
             catch (Throwable t) {
                 JsErrorReport wrapped = JsErrorReport.from(t);
                 ok("C10 解包 ExecutionException 链", wrapped != null && wrapped.hasLocation(),
@@ -115,8 +115,8 @@ public class JsErrorSuite {
             // ---------- D. 崩溃防护：无限递归（原 SIGSEGV）----------
             System.out.println("-- D. 崩溃防护 --");
             QuickJSException se = expectJsError("D1 无限递归不崩溃", () ->
-                    e.callAsyncInline(ctx, "function f(n){return f(n+1);} globalThis.__spider_ret=f(0);",
-                            "d1_recursion", 3000, 1));
+                    L3TestBridge.call(e, ctx, "function f(n){return f(n+1);} globalThis.__spider_ret=f(0);",
+                            "d1_recursion", 3000));
             if (se != null) {
                 String msg = se.getMessage() == null ? "" : se.getMessage();
                 ok("D2 递归错误含 stack overflow", msg.toLowerCase().contains("stack overflow"),
@@ -131,7 +131,7 @@ public class JsErrorSuite {
                         "stackLen=" + (sr.stack == null ? 0 : sr.stack.length()));
             }
             // 崩溃后引擎仍可用（铁律：不崩溃引擎）
-            Object after = e.callAsyncInline(ctx, "globalThis.__spider_ret = 1+1;", "d6_after", 1500, 1);
+            Object after = L3TestBridge.call(e, ctx, "globalThis.__spider_ret = 1+1;", "d6_after", 1500);
             ok("D6 崩溃后引擎仍可用", Integer.valueOf(2).equals(after) || "2".equals(String.valueOf(after)),
                     "after=" + after);
 

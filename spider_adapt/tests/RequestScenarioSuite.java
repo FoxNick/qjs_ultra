@@ -101,17 +101,8 @@ public class RequestScenarioSuite {
         return v;
     }
     static Object call(QuickJsEngine engine, Spider sp, String fn, String args) throws Exception {
-        CompletableFuture<Object> f = new CompletableFuture<>();
-        engine.execute(() -> {
-            synchronized (engine.lock()) {
-                try {
-                    Object v = engine.callAsyncInline(sp.contextHandle(),
-                            "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 15000);
-                    f.complete(v);
-                } catch (Throwable t) { f.completeExceptionally(t); }
-            }
-        });
-        return f.get(25, TimeUnit.SECONDS);
+        return L3TestBridge.call(engine, sp.contextHandle(),
+                "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 15000);
     }
     @SuppressWarnings("unchecked")
     static Map<String, Object> json(Object s) {

@@ -110,17 +110,8 @@ public class WebApiSuite {
     }
 
     static Object call(QuickJsEngine engine, Spider sp, String fn, String args) throws Exception {
-        CompletableFuture<Object> f = new CompletableFuture<>();
-        engine.execute(() -> {
-            synchronized (engine.lock()) {
-                try {
-                    Object v = engine.callAsyncInline(sp.contextHandle(),
-                            "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 8000);
-                    f.complete(v);
-                } catch (Throwable t) { f.completeExceptionally(t); }
-            }
-        });
-        return f.get(15, TimeUnit.SECONDS);
+        return L3TestBridge.call(engine, sp.contextHandle(),
+                "globalThis.__spider_ret = await globalThis.__JS_SPIDER__." + fn + "(" + args + ");", fn, 8000);
     }
 
     public static void main(String[] args) throws Exception {

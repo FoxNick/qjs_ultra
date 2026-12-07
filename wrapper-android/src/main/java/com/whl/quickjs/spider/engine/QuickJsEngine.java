@@ -24,7 +24,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 
 /**
  * Spider 单运行时引擎（父子上下文模式的宿主）。
@@ -47,8 +46,6 @@ public final class QuickJsEngine implements Closeable {
     private final ExecutorService executor;
     private final SpiderModuleLoader moduleLoader;
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    /** 异步事务 token 序列：每次 callAsyncInline 生成唯一 id 写入 __spider_done，杜绝旧事务残留 job 误判。 */
-    private static final AtomicLong TRANSACTION_SEQ = new AtomicLong();
     /** 最近一次 JS 错误报告（业务层异常链路的可观测出口；volatile 供跨线程读取）。 */
     private volatile JsErrorReport lastError;
     /**
@@ -82,24 +79,46 @@ public final class QuickJsEngine implements Closeable {
     private final AtomicBoolean loopStarted = new AtomicBoolean(false);
     private final AtomicBoolean loopStopping = new AtomicBoolean(false);
 
-    /** 单个句柄式异步事务（多源并发的最小调度单元）。 */
+    /**
+     * 单个异步事务（多源并发的最小调度单元）。两种等价形态：
+     * <ul>
+     *   <li>句柄式（业务主链）：objExpr/method/argsSupplier → evaluateRef + invoke；</li>
+     *   <li>body 式（诊断/测试）：body/tag → evaluateRef(async IIFE) 直接得 Promise。</li>
+     * </ul>
+     * 两者的 Promise 后续统一由 {@link #drainRefTx()} pump + {@link #settleRefTx(RefTx)} 收敛，
+     * 语义一致（fulfilled→值 / rejected→带 stack 异常），共享同一并发调度与铁律保证。
+     */
     private static final class RefTx {
         final long token;
         final long ctx;
+        // 句柄式字段（body 式时为 null）
         final String objExpr;
         final String method;
         final java.util.function.Supplier<Object[]> argsSupplier;
+        // body 式字段（句柄式时为 null）
+        final String body;
+        final String tag;
         final CompletableFuture<Object> future;
         final long deadlineNanos;
         boolean started = false;          // 是否已 evaluate+invoke（仅协调线程在 engineLock 内访问）
         JSPromise promise = null;         // 持有的 Promise JSRef（须在 JS 线程 close）
         boolean promiseClosed = false;
 
+        /** 句柄式构造：evaluateRef(objExpr) → invoke(method, args)。 */
         RefTx(long token, long ctx, String objExpr, String method,
               java.util.function.Supplier<Object[]> argsSupplier,
               CompletableFuture<Object> future, long deadlineNanos) {
             this.token = token; this.ctx = ctx; this.objExpr = objExpr; this.method = method;
-            this.argsSupplier = argsSupplier; this.future = future; this.deadlineNanos = deadlineNanos;
+            this.argsSupplier = argsSupplier; this.body = null; this.tag = null;
+            this.future = future; this.deadlineNanos = deadlineNanos;
+        }
+
+        /** body 式构造：evaluateRef(async IIFE(body)) → 直接得 Promise。 */
+        RefTx(long token, long ctx, String body, String tag, boolean bodyMode,
+              CompletableFuture<Object> future, long deadlineNanos) {
+            this.token = token; this.ctx = ctx; this.body = body; this.tag = tag;
+            this.objExpr = null; this.method = null; this.argsSupplier = null;
+            this.future = future; this.deadlineNanos = deadlineNanos;
         }
     }
 
@@ -316,6 +335,16 @@ public final class QuickJsEngine implements Closeable {
         long token = REF_TOKEN_SEQ.incrementAndGet();
         RefTx tx = new RefTx(token, ctx, objExpr, method, argsSupplier, out,
                 System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs)));
+        return enqueueRefTx(tx);
+    }
+
+    /**
+     * 统一入队：登记事务 + Future 追踪 + 关闭竞态收敛 + 唤醒协调线程。
+     * submitRefTx（句柄式）与 submitBodyTx（body 式）共用，杜绝两处重复导致的悬挂差异。
+     */
+    private CompletableFuture<Object> enqueueRefTx(RefTx tx) {
+        CompletableFuture<Object> out = tx.future;
+        long token = tx.token;
         refTxTable.put(token, tx);
         pendingFutures.add(out);
         out.whenComplete((v, t) -> {
@@ -332,6 +361,26 @@ public final class QuickJsEngine implements Closeable {
         ensureAsyncLoop();
         signalResolution(); // 唤醒协调线程：有新事务待启动
         return out;
+    }
+
+    /**
+     * L3 统一异步入口：提交任意 async body 求值，立即返回 Future（非阻塞）。
+     *
+     * <p>承接原 {@code callAsyncInline} 的诊断/测试能力：body 被包进 async IIFE，
+     * 以 {@code globalThis.__spider_ret} 作返回值，异常经 rejected Promise 原样抛出
+     * （带 stack）。与原内联版语义完全一致，但纳入 L3 统一事件循环——多 body 事务
+     * 同样真并发、统一 pump、按各自 Promise 收敛，共享全部铁律保证。
+     *
+     * @param body    async 函数体（可含 await / __spider_ret 赋值 / throw）
+     * @param tag     源文件名（用于 JS 错误位置报告，如 c1_report.js）
+     */
+    public CompletableFuture<Object> submitBodyTx(long ctx, String body, String tag, long timeoutMs) {
+        if (closed.get()) { throw new IllegalStateException("engine closed"); }
+        CompletableFuture<Object> out = new CompletableFuture<>();
+        long token = REF_TOKEN_SEQ.incrementAndGet();
+        RefTx tx = new RefTx(token, ctx, body, tag, true, out,
+                System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(1L, timeoutMs)));
+        return enqueueRefTx(tx);
     }
 
     /** 首次 submitRefTx 时惰性启动唯一的异步协调线程。 */
@@ -406,27 +455,66 @@ public final class QuickJsEngine implements Closeable {
         }
     }
 
-    /** 启动单个事务：evaluateRef + invoke → 注册 Promise（挂起）或直接收敛同步返回值。 */
+    /**
+     * 记录事务错误到 lastError。body 式诊断事务需与原 callAsyncInline 语义一致
+     * （每次事务清空、错误无条件覆盖，保证 lastError 反映"本次"调用）；句柄式业务事务
+     * 在并发多源下保留首个错误（if-null 守卫），避免相互覆盖丢失首个根因。
+     */
+    private void recordTxError(RefTx tx, Throwable t) {
+        if (tx.body != null) {
+            lastError = JsErrorReport.from(t);
+        } else if (lastError == null) {
+            lastError = JsErrorReport.from(t);
+        }
+    }
+
+    /** 启动单个事务：body 式 evaluateRef(async IIFE) 或 句柄式 evaluateRef+invoke → 注册 Promise。 */
     private void startRefTx(RefTx tx) {
         tx.started = true; // 先置位：即便失败也只尝试一次，结果由 Future 收敛
+        if (tx.body != null) lastError = null; // body 式：每次事务先清空，对齐原 callAsyncInline
         try {
-            Object[] args = tx.argsSupplier != null ? tx.argsSupplier.get() : new Object[0];
-            try (JSRef objRef = isolate.evaluateRef(tx.ctx, tx.objExpr, "spider-iface.js")) {
-                if (objRef.typeOf() != JSRef.TYPE_OBJECT) {
-                    tx.future.complete(null);
-                    return;
+            JSRef ret;
+            if (tx.body != null) {
+                // body 式：包成 async IIFE，return __spider_ret 作 fulfilled 值；throw 走 rejected。
+                // 语义与原 callAsyncInline 完全一致，但对象是 Promise 句柄，走统一收敛。
+                String expr = "(async function(){ globalThis.__spider_ret = undefined;"
+                        + " try { " + tx.body + " } finally {} return globalThis.__spider_ret; })();";
+                // body 的同步部分在 evaluateRef 阶段执行——启用 eval 超时兜底，防止
+                // while(true){} 之类同步死循环卡死协调线程（原 callAsyncInline 同款保护）。
+                long remainingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(
+                        tx.deadlineNanos - System.nanoTime());
+                isolate.setEvaluationTimeout(Math.max(1L, remainingMs));
+                try {
+                    ret = isolate.evaluateRef(tx.ctx, expr, tx.tag + ".js");
+                } finally {
+                    // 复位，避免污染本 context 后续 pump / 同步 evaluate / module 编译。
+                    try { isolate.setEvaluationTimeout(0L); } catch (Throwable ignored) {}
                 }
-                JSRef ret = objRef.asObject().invoke(tx.method, args);
-                if (ret.typeOf() == JSRef.TYPE_PROMISE) {
-                    tx.promise = ret.asPromise();
-                } else {
-                    // 非 Promise（同步方法）：直接收敛并释放
-                    try { tx.future.complete(ret.toJava()); } finally { ret.close(); }
+            } else {
+                // 句柄式：evaluateRef(objExpr) → invoke(method, args)
+                Object[] args = tx.argsSupplier != null ? tx.argsSupplier.get() : new Object[0];
+                JSRef objRef = isolate.evaluateRef(tx.ctx, tx.objExpr, "spider-iface.js");
+                try {
+                    if (objRef.typeOf() != JSRef.TYPE_OBJECT) {
+                        tx.future.complete(null);
+                        return;
+                    }
+                    ret = objRef.asObject().invoke(tx.method, args);
+                } finally {
+                    objRef.close();
                 }
+            }
+            if (ret.typeOf() == JSRef.TYPE_PROMISE) {
+                // asPromise() 返回 (JSPromise) this，与 ret 是同一句柄——不可再 close ret，
+                // 否则等于提前释放 promise。由 closePromiseRef 在收敛时统一关闭。
+                tx.promise = ret.asPromise();
+            } else {
+                // 非 Promise（同步方法 / body 无 await 的立即值）：直接收敛并释放
+                try { tx.future.complete(ret.toJava()); } finally { ret.close(); }
             }
         } catch (Throwable t) {
             closePromiseRef(tx);
-            if (lastError == null) lastError = JsErrorReport.from(t);
+            recordTxError(tx, t);
             tx.future.completeExceptionally(t);
         }
     }
@@ -442,7 +530,7 @@ public final class QuickJsEngine implements Closeable {
             }
         } catch (Throwable t) {
             closePromiseRef(tx);
-            if (lastError == null) lastError = JsErrorReport.from(t);
+            recordTxError(tx, t);
             tx.future.completeExceptionally(t);
             return;
         }
@@ -476,225 +564,20 @@ public final class QuickJsEngine implements Closeable {
         }
     }
 
-    /** 在单线程池 + 引擎锁内执行异步求值事务（求值→泵→读结果）。 */
-    public Object callAsync(long ctx, String body, String tag, int maxTicks) {
-        return callAsync(ctx, body, tag, (long) maxTicks);
-    }
-
-    /** 在单线程池 + 引擎锁内执行异步求值事务（timeoutMs 为真实毫秒超时）。 */
-    public Object callAsync(long ctx, String body, String tag, long timeoutMs) {
-        return submitAsync(() -> callAsyncInline(ctx, body, tag, timeoutMs, DEFAULT_ASYNC_IDLE_WAIT_MS));
-    }
-
     /**
-     * 求值→泵→读结果的同步内联版本：调用方须已在单线程池 + 引擎锁内
-     * （供 Spider.call 复用同一串行事务，避免单线程池内二次提交死锁）。
-     *
-     * <p><b>并发正确性要点</b>：JS 侧 {@code await req(...)} 挂起后，真正的 HTTP 响应由
-     * OkHttp enqueue 后台线程完成并跨线程 enqueueResolution；若用固定次数的 {@code Thread.yield()}
-     * 忙等，yield 几乎不产生真实让出时间，循环会在 HTTP 返回前耗尽而提前返回 null。
-     * 这里改为「带真实时间上限的泵送循环 + 短休眠」，让后台线程有真实时间片完成 resolve，
-     * 同时以 deadline 兜底杜绝无限等待（铁律：不崩溃、不卡死）。
+     * 把 rejected Promise 的 reason（Error 对象 → Map 含 name/message/stack）转成带源码位置的异常。
+     * message 首行按协议二拼成 {@code name: message}，与 native takeUnhandledRejection 直抛格式一致，
+     * 使 JsErrorReport.from 能正确解析 name（如 TypeError），而非退化为默认 JsError。
      */
-    public Object callAsyncInline(long ctx, String body, String tag) {
-        return callAsyncInline(ctx, body, tag, DEFAULT_ASYNC_TIMEOUT_MS, DEFAULT_ASYNC_IDLE_WAIT_MS);
-    }
-
-    /** 兼容旧签名：maxTicks 解释为总超时毫秒上限。 */
-    public Object callAsyncInline(long ctx, String body, String tag, int maxTicks) {
-        return callAsyncInline(ctx, body, tag, maxTicks, DEFAULT_ASYNC_IDLE_WAIT_MS);
-    }
-
-    public Object callAsyncInline(long ctx, String body, String tag,
-                                  long timeoutMs, long idleWaitMs) {
-        // 业务层不做 JS try/catch 包裹——原因（实测）：栈耗尽时 catch 调用帧无法建立，
-        // 会把栈溢出异常静默吞掉（既不写全局、也不上抛），失去"报告位置"的机会。
-        // 异常链路完整性由 native 两道防线保证（本轮修复）：
-        //   ① setMaxStackSize —— 递归崩溃 SIGSEGV 转为可捕获的 JS InternalError；
-        //   ② takeUnhandledRejection 提取 Error.stack —— rejected Promise 保留 file:line:col。
-        // 业务层只负责：清零上次报告 → 记录本次异常报告 → 原样上抛（铁律 C：不改语义）。
-        //
-        // #108 打磨①：引入 __spider_done 完成标志。旧逻辑用「__spider_ret != null」判定事务完成，
-        // 但源接口合法地返回 undefined/null 时该值恒为 null，导致每次都要跑满 timeoutMs（如 10s）
-        // 才返回——确定的接口卡顿。现由 async IIFE 的 finally 无条件置 done=true，
-        // Java 侧以 done 为准：done 后即便 ret 为 null 也是合法结果，立即返回。
-        // 异常路径仍由 native takeUnhandledRejection 原样抛错（finally 不改变异常语义）。
-        long token = TRANSACTION_SEQ.incrementAndGet();
-        String expr = "(async function(){ globalThis.__spider_ret = undefined; globalThis.__spider_done = 0;"
-                + " try { " + body + " } finally { globalThis.__spider_done = " + token + "; } })();";
-        lastError = null;
-        // #108 打磨③：eval 阶段超时兜底。body 顶层若含同步死循环（如 while(true){} 无 await），
-        // evaluateAsync 会在 deadline 计算之前就卡住。这里启用 runtime 级 eval 超时，
-        // 使 prepareExecution 的 interrupt handler 在 timeoutMs 后中断同步死循环。
-        // pump 阶段由 budget deadline 优先覆盖（prepareExecution 中 execDeadlineAbsMs_ 优先），
-        // 两者不冲突；事务结束在 finally 复位为 0，避免污染后续同步 evaluate/module 编译。
-        isolate.setEvaluationTimeout(Math.max(1L, timeoutMs));
-        try {
-            // 显式重置，杜绝上一次事务残留的 token 造成误判。
-            isolate.setProperty(ctx, "__spider_done", 0L);
-            isolate.setProperty(ctx, "__spider_ret", null);
-            isolate.evaluateAsync(ctx, expr, tag + ".js");
-            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
-                    Math.max(1L, timeoutMs));
-            Object v = null;
-            boolean[] pumpStatus = new boolean[1];
-            do {
-                // L2：在 pump 之前快照 generation。pump 期间若有异步结果入队会递增
-                // generation，随后 awaitResolution 检测到变化立即返回，杜绝信号丢失。
-                long genSnapshot = waitGeneration.get();
-                // #108 打磨②：把剩余预算下推到 C 层，job 内死循环能在 deadline 处被中断，
-                // 不再出现「单次 pumpUntilIdle 内部死循环、Java 侧 deadline 来不及生效」的挂起。
-                long remainingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-                if (remainingMs <= 0) break;
-                isolate.pumpUntilIdleBudget(ctx, 128, remainingMs, pumpStatus);
-                Object doneFlag = isolate.getProperty(ctx, "__spider_done");
-                // 只认本次 token：旧事务残留 job 写入的是旧 token，不会误判为本次完成。
-                if (doneFlag instanceof Number && ((Number) doneFlag).longValue() == token) {
-                    // 事务已完成：ret 可能为 null（源返回 undefined），这也是合法结果。
-                    return isolate.getProperty(ctx, "__spider_ret");
-                }
-                // L2：条件等待替代固定 sleep。被 resolution 唤醒或等到剩余预算耗尽即返回，
-                // 上限受 deadline 约束；无结果时最多等 idleWaitMs，避免单个源长时间空占线程。
-                long waitMs = Math.min(Math.max(1L, idleWaitMs), remainingMs);
-                awaitResolution(genSnapshot, waitMs);
-            } while (System.nanoTime() < deadline && !closed.get());
-            return v;
-        } catch (Throwable t) {
-            // 所有 JS 错误（顶层语法错/栈溢出/async rejected）都经 native 带 stack 抛出；
-            // 这里统一记录结构化报告并原样上抛，供业务层可观测。
-            lastError = JsErrorReport.from(t);
-            throw t;
-        } finally {
-            // 复位 eval 超时，避免污染本 context 后续同步 evaluate / module 编译。
-            try { isolate.setEvaluationTimeout(0L); } catch (Throwable ignored) {}
-        }
-    }
-
-    /**
-     * 句柄式异步接口调用（本轮新链路，替代 __spider_ret 拼字符串轮询）。
-     *
-     * <p>在单线程池 + 引擎锁内：求 __JS_SPIDER__ 对象句柄 → 取方法句柄 → invoke（真实
-     * this 绑定）→ 泵 Promise job 至 settle → 取结果并 toJava。全程 JSRef
-     * try-with-resources 释放，杜绝句柄泄露。HTTP 后台线程 resolve 期间以短 sleep
-     * 让出时间片，deadline 兜底防永久挂起。
-     *
-     * @param objExpr 求接口对象的 JS 表达式（通常 globalThis.__JS_SPIDER__）
-     * @param method  接口方法名
-     * @param args    实参（Java 值；RawJs 需先 evaluateRef 成句柄，由调用方转换）
-     */
-    public Object callAsyncRef(long ctx, String objExpr, String method, Object... args) {
-        return submitAsync(() -> callAsyncRefInline(ctx, objExpr, method, args));
-    }
-
-    /**
-     * L1：非阻塞异步事务提交——返回 CompletableFuture，调用方线程立即返回，
-     * 结果就绪后由 Future 通知。work 在单线程池 + 引擎锁内执行，与既有串行语义一致。
-     *
-     * <p>Future 纳入 {@link #pendingFutures} 追踪，完成时自动移除（whenComplete），
-     * 既避免集合膨胀，又保证 close() 期间能对在途 Future completeExceptionally。
-     * execute() 抛 RejectedExecutionException（close 竞态）时立即 completeExceptionally，
-     * 绝不留下悬挂 Future。
-     */
-    private CompletableFuture<Object> submitFuture(Supplier<Object> work) {
-        if (closed.get()) throw new IllegalStateException("engine closed");
-        CompletableFuture<Object> out = new CompletableFuture<>();
-        pendingFutures.add(out);
-        out.whenComplete((v, t) -> pendingFutures.remove(out)); // 完成即解除追踪
-        try {
-            execute(() -> {
-                synchronized (engineLock) {
-                    try { out.complete(work.get()); }
-                    catch (Throwable t) {
-                        if (lastError == null) lastError = JsErrorReport.from(t);
-                        out.completeExceptionally(t);
-                    }
-                }
-            });
-        } catch (Throwable submitFailure) {
-            // execute 失败（引擎已关/线程池已 shutdown）：绝不留下悬挂的 Future。
-            pendingFutures.remove(out);
-            out.completeExceptionally(submitFailure);
-        }
-        return out;
-    }
-
-    /**
-     * L1 公开 API：非阻塞异步求值，立即返回 Future。调用方可 thenAccept / allOf 聚合，
-     * 适合多源并发搜索场景（不再阻塞调用线程）。
-     */
-    public CompletableFuture<Object> callAsyncFuture(long ctx, String body, String tag, long timeoutMs) {
-        return submitFuture(() -> callAsyncInline(ctx, body, tag, timeoutMs, DEFAULT_ASYNC_IDLE_WAIT_MS));
-    }
-
-    /** L1 公开 API：非阻塞句柄式接口调用，立即返回 Future。 */
-    public CompletableFuture<Object> callAsyncRefFuture(long ctx, String objExpr, String method, Object... args) {
-        return submitFuture(() -> callAsyncRefInline(ctx, objExpr, method, args));
-    }
-
-    /**
-     * 统一的异步事务提交模板（阻塞兼容壳）：语义同旧版——提交后在调用线程等待结果。
-     * 新代码应优先用 {@link #callAsyncFuture} / {@link #submitFuture} 避免阻塞。
-     */
-    private Object submitAsync(Supplier<Object> work) {
-        CompletableFuture<Object> out = submitFuture(work);
-        try { return out.get(); }
-        catch (java.util.concurrent.ExecutionException e) {
-            Throwable c = e.getCause();
-            if (c instanceof RuntimeException) throw (RuntimeException) c;
-            throw new RuntimeException(c);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("interrupted", e);
-        }
-    }
-
-    /** 句柄式异步调用的同步内联版本：调用方须已在单线程池 + 引擎锁内。 */
-    public Object callAsyncRefInline(long ctx, String objExpr, String method, Object[] args) {
-        lastError = null;
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
-                Math.max(1L, DEFAULT_ASYNC_TIMEOUT_MS));
-        try (JSRef objRef = isolate.evaluateRef(ctx, objExpr, "spider-iface.js")) {
-            if (objRef.typeOf() != JSRef.TYPE_OBJECT) return null;
-            com.whl.quickjs.wrapper.JSObject obj = objRef.asObject();
-            JSRef ret = obj.invoke(method, args);
-            try {
-                int st = ret.typeOf();
-                if (st == JSRef.TYPE_PROMISE) {
-                    JSPromise p = ret.asPromise();
-                    do {
-                        // L2：快照 generation 后泵，pump 期间到达的 resolution 会被记录。
-                        long genSnapshot = waitGeneration.get();
-                        p.awaitSettled(128);
-                        if (p.isFulfilled() || p.isRejected()) break;
-                        long remainingMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-                        if (remainingMs <= 0) break;
-                        long waitMs = Math.min(Math.max(1L, DEFAULT_ASYNC_IDLE_WAIT_MS), remainingMs);
-                        awaitResolution(genSnapshot, waitMs);
-                    } while (System.nanoTime() < deadline && !closed.get());
-
-                    if (p.isPending()) return null; /* 超时：按旧链路语义返回 null */
-                    return settledValue(p); /* fulfilled→值 / rejected→带 stack 异常，句柄统一关闭 */
-                }
-                return ret.toJava();
-            } finally {
-                ret.close();
-            }
-        } catch (QuickJSException e) {
-            lastError = JsErrorReport.from(e);
-            throw e;
-        } catch (Throwable t) {
-            lastError = JsErrorReport.from(t);
-            throw t;
-        }
-    }
-
-    /** 把 rejected Promise 的 reason（Error 对象 → Map 含 stack）转成带源码位置的异常。 */
     private static QuickJSException rejectedError(JSRef reason) {
+        String name = null;
         String msg = "async rejected";
         String stack = "";
         Object javaReason = reason.toJava();
         if (javaReason instanceof java.util.Map) {
             Map<?, ?> m = (Map<?, ?>) javaReason;
+            Object nm = m.get("name");
+            if (nm != null) name = String.valueOf(nm);
             Object sm = m.get("stack");
             if (sm != null) stack = String.valueOf(sm);
             Object mm = m.get("message");
@@ -702,7 +585,9 @@ public final class QuickJsEngine implements Closeable {
         } else if (javaReason != null) {
             msg = String.valueOf(javaReason);
         }
-        String full = stack.isEmpty() ? msg : msg + "\n" + stack;
+        // 协议二首行 "XxxError: msg"；无 name 时退回裸 message（native 直抛兼容）。
+        String head = (name != null && !name.isEmpty()) ? name + ": " + msg : msg;
+        String full = stack.isEmpty() ? head : head + "\n" + stack;
         return new QuickJSException(full, true);
     }
 

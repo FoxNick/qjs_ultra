@@ -94,18 +94,9 @@ public class HttpConfigSuite {
                         "body=" + new String(cap.body, java.nio.charset.StandardCharsets.UTF_8));
             }
 
-            /* 3) 别名等价（直接用底层 callAsyncInline 调 aliases） */
-            CompletableFuture<String> af = new CompletableFuture<>();
-            engine.execute(() -> {
-                synchronized (engine.lock()) {
-                    try {
-                        Object v = engine.callAsyncInline(sp.contextHandle(),
-                                "globalThis.__spider_ret = await globalThis.__JS_SPIDER__.aliases();", "aliases", 5000);
-                        af.complete(String.valueOf(v));
-                    } catch (Throwable t) { af.completeExceptionally(t); }
-                }
-            });
-            Map<String, Object> am = json(af.get(10, TimeUnit.SECONDS));
+            /* 3) 别名等价（走 L3 统一异步入口调 aliases） */
+            Map<String, Object> am = json(String.valueOf(L3TestBridge.call(engine, sp.contextHandle(),
+                    "globalThis.__spider_ret = await globalThis.__JS_SPIDER__.aliases();", "aliases", 5000)));
             ok("3 reqAsync/httpAsync/http 别名均异步可用", am != null, "raw=" + am);
             if (am != null) {
                 eq("3 reqAsync 结果", "{\"echo\":\"GET\"}", String.valueOf(am.get("a")));
@@ -113,18 +104,9 @@ public class HttpConfigSuite {
                 eq("3 http 结果", "{\"echo\":\"GET\"}", String.valueOf(am.get("c")));
             }
 
-            /* 4) complete 回调 */
-            CompletableFuture<String> cf = new CompletableFuture<>();
-            engine.execute(() -> {
-                synchronized (engine.lock()) {
-                    try {
-                        Object v = engine.callAsyncInline(sp.contextHandle(),
-                                "globalThis.__spider_ret = await globalThis.__JS_SPIDER__.complete();", "complete", 5000);
-                        cf.complete(String.valueOf(v));
-                    } catch (Throwable t) { cf.completeExceptionally(t); }
-                }
-            });
-            Map<String, Object> cm = json(cf.get(10, TimeUnit.SECONDS));
+            /* 4) complete 回调（走 L3 统一异步入口） */
+            Map<String, Object> cm = json(String.valueOf(L3TestBridge.call(engine, sp.contextHandle(),
+                    "globalThis.__spider_ret = await globalThis.__JS_SPIDER__.complete();", "complete", 5000)));
             ok("4 complete 回调被执行", cm != null && Boolean.TRUE.equals(cm.get("done")), "raw=" + cm);
 
             sp.close();

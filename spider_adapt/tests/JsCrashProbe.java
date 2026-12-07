@@ -26,27 +26,27 @@ public class JsCrashProbe {
             final long ctx = e.createSourceContext();
             switch (scene) {
                 case "1": // 原生 throw
-                    System.out.println("S1: " + e.callAsyncInline(ctx, "throw new Error('S1')", "s1", 1000, 1));
+                    System.out.println("S1: " + L3TestBridge.call(e, ctx, "throw new Error('S1')", "s1", 1000));
                     break;
                 case "2": // 深度递归（栈溢出）
-                    System.out.println("S2: " + e.callAsyncInline(ctx,
-                            "function f(n){return f(n+1);} globalThis.__spider_ret=f(0);", "s2", 1500, 1));
+                    System.out.println("S2: " + L3TestBridge.call(e, ctx,
+                            "function f(n){return f(n+1);} globalThis.__spider_ret=f(0);", "s2", 1500));
                     break;
                 case "3": // 超大数组分配（OOM 压力）
-                    System.out.println("S3: " + e.callAsyncInline(ctx,
-                            "var a=[]; for(var i=0;i<1000000;i++)a.push(i); globalThis.__spider_ret=a.length;", "s3", 3000, 1));
+                    System.out.println("S3: " + L3TestBridge.call(e, ctx,
+                            "var a=[]; for(var i=0;i<1000000;i++)a.push(i); globalThis.__spider_ret=a.length;", "s3", 3000));
                     break;
                 case "4": // Function 构造器 eval（危险动态代码）
-                    System.out.println("S4: " + e.callAsyncInline(ctx,
-                            "globalThis.__spider_ret = new Function('return 1+2')();", "s4", 1000, 1));
+                    System.out.println("S4: " + L3TestBridge.call(e, ctx,
+                            "globalThis.__spider_ret = new Function('return 1+2')();", "s4", 1000));
                     break;
                 case "5": // 二次 eval 闭包（上一轮 SIGSEGV 路径）
-                    System.out.println("S5: " + e.callAsyncInline(ctx,
-                            "var s='(()=>{return 42;})'; var fn=eval(s); globalThis.__spider_ret=fn();", "s5", 1000, 1));
+                    System.out.println("S5: " + L3TestBridge.call(e, ctx,
+                            "var s='(()=>{return 42;})'; var fn=eval(s); globalThis.__spider_ret=fn();", "s5", 1000));
                     break;
                 case "6": // Java 回调里抛错（Global._http 边界）
-                    System.out.println("S6: " + e.callAsyncInline(ctx,
-                            "globalThis.__spider_ret = _http('x',{promise:false});", "s6", 1000, 1));
+                    System.out.println("S6: " + L3TestBridge.call(e, ctx,
+                            "globalThis.__spider_ret = _http('x',{promise:false});", "s6", 1000));
                     break;
                 default:
                     System.out.println("unknown scene " + scene);
