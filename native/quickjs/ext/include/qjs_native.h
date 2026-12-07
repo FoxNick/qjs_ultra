@@ -417,10 +417,18 @@ typedef pthread_mutex_t     qjs_mutex_t;
 #define qjs_assert(condition)
 
 /*
- * 核心类 ID 偏移量，从 64 开始避免与 QuickJS 内置类冲突。
+ * 核心类 ID 偏移量。
+ *
+ * 关键约束：QuickJS 的 JS_NewClassID 从 JS_CLASS_INIT_COUNT(=65) 开始动态分配
+ * （intl 的 Collator/Locale/Segmenter 等十余个内置类）。旧值 64 与静态段
+ * [64,89] 会与动态分配的 class_id 碰撞，导致 com.whl.quickjs 扩展对象
+ * （URL/URLSearchParams/Cheerio...）与 intl 对象共用同一 class_id，
+ * GC 用错误 finalizer 释放 → 类型混淆 UAF（new URLSearchParams()+await 稳定 SIGSEGV，
+ * 栈为 js_collator_finalizer→__js_free）。
+ * 将静态段抬到 256 起，彻底避开动态分配区（上限 1<<16，安全）。
  * 每个模块注册时分配一个唯一 ID。
  */
-#define QJS_CORE_CLASS_ID_OFFSET    64
+#define QJS_CORE_CLASS_ID_OFFSET    256
 #define QJS_CORE_CLASS_ID_BUFFER            (QJS_CORE_CLASS_ID_OFFSET)
 #define QJS_CORE_CLASS_ID_UINT8_ARRAY_CTOR  (QJS_CORE_CLASS_ID_OFFSET + 1)
 /* TextEncoder/TextDecoder 由 qjs_textcodec（Lexbor）提供 */

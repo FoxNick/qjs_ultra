@@ -229,3 +229,52 @@ ok/reject/slow-timeout/abort 四类事务同批并发，验证各自 Future 确�
 | normal 回归 | ApiConsistency / SpiderAdapt / AsyncOrchestration / AsyncLifecycle / AsyncDeadline / FetchConformance / WebApi | 全绿（见下）|
 
 改动文件：`webapi.js`（Fetch 错误归一 + redirect 下推）、`quickjs_isolate.h`（Error→Java 补字段）、`build.sh`（接入 2 新测试到 normal/ASAN）、新增 `FetchErrorPathSuite.java` / `AsyncErrorPathSuite.java`、本报告，以及重编的 normal/ASAN `libqjsiso.so`。
+
+---
+
+## 9. 各请求场景模式逐项测试 + 根治扩展类 ID 与 intl 类 ID 冲突 UAF
+
+本轮目标：把 Fetch/_http 的全部请求模式做成穷尽式矩阵逐项验证。过程中**发现并根治一个此前潜伏的 native UAF（生产级 SIGSEGV）**。
+
+### 9.1 各请求场景模式矩阵（新增 `RequestScenarioSuite`，38 项全绿）
+
+按 9 个维度系统覆盖，逐项断言（真实 HttpServer + 真实 OkHttp）：
+
+| 维度 | 覆盖项 |
+|---|---|
+| ① HTTP 方法 | GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD/自定义 PROPFIND/小写归一化/GET 带 body 拒绝 |
+| ② Body 模式 | 无/文本/JSON/URLSearchParams/Uint8Array 二进制/ArrayBuffer/中文 UTF-8/req data 对象序列化 |
+| ③ Header 模式 | 自定义透传/body 自动补 content-type/显式 content-type 覆盖（含 OkHttp charset 规范化） |
+| ④ 响应解码 | text UTF-8/json/arrayBuffer 字节/空 body/bodyUsed 二次消费拒绝 |
+| ⑤ 状态码 | 200/404/500 的 ok 语义/statusText |
+| ⑥ Cookie | Cookie 为 Fetch 禁头按标准过滤；set-cookie 响应解析 |
+| ⑦ Query | 参数透传/urlencode 中文 |
+| ⑧ fetch 双入口 | `fetch(url,init)` / `fetch(new Request)` / init 覆盖 method |
+| ⑨ 并发 | 多方法混合并发/快慢乱序并发结果不串 |
+
+结果：normal 38/38，ASAN 38/38，无报告无崩溃。
+
+### 9.2 发现的真实缺陷：扩展静态 class ID 与 intl 动态 class ID 冲突（严重，native UAF）
+
+**现象**：`new URLSearchParams()` + `append()` + `await` 稳定触发 SIGSEGV，栈为
+`promise_reaction_job → js_async_function_resume → __JS_FreeValueRT → free_gc_object → js_collator_finalizer → __js_free`，
+ASAN 判定 `heap-use-after-free`（`si_addr=-7`，读野指针 `s->locale`）。**上轮基线 so 同样复现**，确认非本轮 Error 改动引入，而是潜伏的引擎缺陷首次被 URLSearchParams 场景触达。
+
+**根因**（编译期静态 ID 与运行时动态 ID 冲突）：
+- 本项目扩展模块用**编译期常量** class ID：`QJS_CORE_CLASS_ID_OFFSET=64`，静态段 [64, 89]（URL=76、URL_SEARCH_PARAMS=77、Cheerio/TextCodec/WASM… 等 26 个）。
+- QuickJS 引擎的 `JS_NewClassID` 从 `JS_CLASS_INIT_COUNT=**65**` 开始动态分配（intl 的 Collator/Locale/DateTimeFormat/Segmenter 等 15 个内置类）。
+- 两段**重叠**：动态分配的 intl 类（如 Collator）拿到与 URLSearchParams 相同的 class_id → GC 用 `js_collator_finalizer` 释放 `qjs_urlsp_obj_t` 对象 → `s->locale` 实为 URLSearchParams 内部指针 → 野指针释放崩溃。这是典型的类型混淆 UAF。
+
+**修复**：把 `QJS_CORE_CLASS_ID_OFFSET` 从 **64 抬到 256**（`JSClassID` 为 uint32，class_array 动态扩容，上限 `1<<16`，256~281 彻底避开动态分配区 65~80），并更新注释说明约束。这是根治，不依赖"少触发"。
+
+**重编**：增量重编静态库 `libqjs_engine.a`（qjs_url 等模块随头文件更新），再用新静态库重编 normal/ASAN 两个 `libqjsiso.so`。
+
+### 9.3 验证（class ID 改动影响所有扩展类，故做全量回归）
+
+| 通道 | 套件 | 结果 |
+|---|---|---|
+| normal | RequestScenarioSuite | 38/38，无 SIGSEGV |
+| ASAN | RequestScenarioSuite / UspProbe(URLSearchParams 最小复现) | 38/38 + 无 ASAN 报告、无崩溃（UAF 根治）|
+| normal 全量回归 | ApiConsistency 16 / SpiderAdapt 21 / HttpMethod 29 / HttpConfig 16 / WebApi 12 / FetchConformance 48 / FetchErrorPath 10 / AsyncErrorPath 15 / AsyncOrchestration 37 / AsyncLifecycle 13 | 全 0 fail，扩展类无副作用 |
+
+改动文件：`qjs_native.h`（class ID 偏移 64→256 + 约束注释）、`build.sh`（接入 RequestScenarioSuite 到 normal/ASAN）、新增 `RequestScenarioSuite.java`、本报告，以及重编的 `libqjs_engine.a` 与 normal/ASAN `libqjsiso.so`（so 为 gitignore 构建产物，不入库）。
