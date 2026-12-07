@@ -258,8 +258,6 @@ public:
         std::lock_guard<std::mutex> lk(callMutex_);
         destroyCv_.notify_all();
     }
-    bool alive() const { return alive_.load(std::memory_order_acquire); }
-
     /* ---- 基本访问 ---- */
     JSRuntime *runtime() const { return rt_; }
     JSContext *mainContext() const { return main_; }
@@ -1335,14 +1333,6 @@ public:
         if (it == refs_.end()) return JS_UNDEFINED;
         if (ctxOut) *ctxOut = it->second.ctx;
         return it->second.value; /* 借用：调用方不得 JS_FreeValue */
-    }
-
-    /* 句柄是否存在且归属指定 context（供跨 context 隔离校验）。 */
-    bool ownsRef(int64_t h, JSContext *ctx) {
-        std::lock_guard<std::recursive_mutex> exec(execMutex_);
-        std::lock_guard<std::mutex> lk(refMutex_);
-        auto it = refs_.find(h);
-        return it != refs_.end() && it->second.ctx == ctx;
     }
 
     /* 复制句柄：借用源句柄的 JSValue 再 retain 一份独立引用，返回新句柄（0=失败）。

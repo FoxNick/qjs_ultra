@@ -284,18 +284,6 @@ Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativeEvaluateAsync(
     JNI_CATCH_VOID
 }
 
-/* 是否有待处理 job：以 pumpJobs 的真实返回为准。
-   这里返回宿主维护的提示位（evaluateAsync 置位，pump 返回 0 时清零）。 */
-JNIEXPORT jboolean JNICALL
-Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativeHasPendingJobs(
-        JNIEnv *env, jobject thiz, jlong isolateHandle) {
-    JNI_TRY_RET(JNI_FALSE)
-    auto iso = IsolateTable::instance().acquire(static_cast<int64_t>(isolateHandle));
-    if (!iso) return JNI_FALSE;
-    return JNI_FALSE; /* 由 Java 层依据 pumpEventLoop 返回值维护，避免误导性死循环 */
-    JNI_CATCH_RET(JNI_FALSE)
-}
-
 /* 设置超时（毫秒，<=0 禁用）。 */
 JNIEXPORT void JNICALL
 Java_com_whl_quickjs_wrapper_QuickJSIsolate_nativeSetEvaluationTimeout(

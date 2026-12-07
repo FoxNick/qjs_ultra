@@ -270,13 +270,6 @@ public class Global {
         return resp == null ? emptyResponse() : resp;
     }
 
-    private Object emptyResponsePromise() {
-        if (iso == null) return emptyResponse();
-        QuickJSIsolate.PendingPromise pp = iso.createPromise();
-        pp.resolveObject(emptyResponse());
-        return pp;
-    }
-
     private static Map<String, Object> emptyResponse() {
         // 保持与真实 HTTP 响应同构，真源读 resp.status/resp.text/resp.ok 不为 undefined。
         Map<String, Object> m = new LinkedHashMap<>();

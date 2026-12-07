@@ -326,3 +326,45 @@ L1 中唯一无法被句柄式 `submitRefTx` 直接替代的是 `callAsyncInline
 `build.sh` 已接入 `L3TestBridge.java` 到统一编译段。改动仅 Java 编排层 + 测试，native 与对外业务行为零变更。
 
 改动文件：`QuickJsEngine.java`、`build.sh`、`docs/true-async-l1l2l3-report.md`、新增 `tests/L3TestBridge.java`，以及改写的 11 个测试套件。
+
+---
+
+## 11. 全项目代码整理：清理死代码 + App 对接收口
+
+### 11.1 目标与边界
+
+在 L1 清理之后，对全部层次做一次「干净整洁」整理：删除无引用死代码、重复旧实现与垃圾文件，明确 App 对接单一入口。**Dart/Flutter 包（`lib/`、`README.md`）是上游合并线，全程不动。**
+
+### 11.2 清理清单（每一项都有「零引用」证据）
+
+| 层 | 删除项 | 判据 |
+|---|---|---|
+| Java | `binding/Req.java`（97 行）、`binding/Res.java`（62 行） | wrapper 层全仓零引用；`SharedBindingInstaller` 走 `@Function/@JSMethod` 注解反射安装，这两个类无注解、无 install 点；stub 里的 `com.fongmi.quickjs.bean.Req/Res` 是另一套类，不受影响 |
+| Java | `QuickJSIsolate.getModuleLoader()`、`Global.emptyResponsePromise()` | private 方法全仓仅定义处，native 用 `setModuleLoaderBridge` 直接回调、不经过 getter；`PendingPromise` 仍被 `_http` 使用故保留 |
+| native | `nativeHasPendingJobs` JNI 函数 | Java 侧 48 个 native 声明无此项，函数体恒返回 `JNI_FALSE`，无调用方 |
+| native | `Isolate::alive()` / `Isolate::ownsRef()` 内联方法 | 全仓仅定义处，无调用 |
+| 注释 | `quickjs_async_jni_util.h` 引用已删除的 `quickjs_wrapper.cpp`；根 `CMakeLists.txt` 引用未编译的 `quickjs-libc.c` | 过时描述，改正 |
+| 垃圾 | `hs_err_pid*.log`×6、`CMakeLists.txt.orig.enhance`、`tests/sources/*.bak*`×5、`lib/libqjsiso.so.bak/.new` | JVM 崩溃日志 / 备份临时文件，非源码、无引用 |
+
+### 11.3 App 对接收口
+
+新增 `docs/app-integration-guide.md`——对外唯一入口文档，聚焦「怎么接、调哪个、异步还是同步、怎么释放、错误怎么看」：
+
+- **加载**：`QuickJSLoader.init()`；**启动**：单例 `Startup()` / `Startup(hostObjects)`；
+- **源实例**：`startup.spider(key, api)`，一源一子 context；
+- **推荐异步**：全部 `*Async` 方法返回 `CompletableFuture`，多源搜索用 `allOf` 汇聚（sum→max 加速）；
+- **兼容同步**：无后缀方法为阻塞壳（对齐 catvod），仅供必须同步的调用点；
+- **释放**：`sp.close()` / `startup.close()`（幂等、无悬挂）；
+- **迁移**：旧 L1 API（`callAsync*` / `submitFuture`）→ `submitBodyTx` / `submitRefTx` / `Spider.*Async`。
+
+保留 `AGENTS.md`/`CLAUDE.md`（pre-commit hook 约定的协作镜像）与 `README_DELIVERY.md`（含独有价值的历史交付总览），不属死代码，不动。
+
+### 11.4 验证
+
+| 通道 | 覆盖 | 结果 |
+|---|---|---|
+| 编译 | wrapper + 全测试 javac、native JNI `g++ -fsyntax-only`、ASAN so 重编 | 全通过 |
+| normal | 21 套件：SpiderAdapt 21 / SpiderConcurrent 33 / HttpConfig 16 / HttpMethod 29 / JsError 34 / SpiderRestore 10 / BindingHost 22 / AppSeamless 8 / AsyncOrchestration 37 / ApiConsistency 16 / AsyncFuture 10 / MultiSourceConcurrency 30 / DestroyRace 8 / CloseRace 15 / AsyncErrorPath 15 / FetchErrorPath 10 / RequestScenario 38 / WebApi 12 / FetchConformance 48 / AsyncLifecycle 13 | **全 0 fail** |
+| ASAN | JsError / AsyncFuture / AsyncErrorPath / AsyncOrchestration / RequestScenario（用含清理的新 so） | **全 0 fail，无 ASAN 报告、无崩溃** |
+
+native 删除项均为死代码，行为等价；对外业务行为零变更。Dart 层零改动。

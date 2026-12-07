@@ -1,7 +1,7 @@
 /*
  * quickjs_async_jni_util.h - 真异步 isolate 层的 JNI / 异常 / 引用工具
  *
- * 复用同步框架（quickjs_wrapper.cpp）经过验证的范式：
+ * 沿用已验证的 JNI / 异常转换范式：
  *   - JniEnvGuard：析构线程 / 回调线程获取有效 JNIEnv 并自动 detach
  *   - getJSErrorStr：提取 JS 异常的 message + stack
  *   - throwJSException / throwJSInterruptedException：异常转换含 OOM 兜底

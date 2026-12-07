@@ -403,11 +403,6 @@ public final class QuickJSIsolate implements Closeable {
         nativeSetModuleLoader(nativeHandle, moduleLoader);
     }
 
-    /** 供 native 回调取用当前 loader（JNI 入口，请勿主动调用）。 */
-    private ModuleLoader getModuleLoader() {
-        return moduleLoader;
-    }
-
     /* ---------- 运行时操作（runtime 级，一次配置全 context 生效） ---------- */
 
     /** 设置内存上限（字节，<=0 使用引擎默认）。runtime 级，影响所有 context。 */
