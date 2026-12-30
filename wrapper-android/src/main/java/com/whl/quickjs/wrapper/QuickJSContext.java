@@ -194,7 +194,7 @@ public class QuickJSContext implements Closeable {
     private long runtime;
     private long context;
     private final long currentThreadId;
-    private boolean destroyed = false;
+    private volatile boolean destroyed = false;
     private final HashMap<Integer, JSCallFunction> callFunctionMap = new HashMap<>();
 
     private ModuleLoader moduleLoader;
@@ -319,9 +319,11 @@ public class QuickJSContext implements Closeable {
         this.leakDetectionListener = leakDetectionListener;
     }
 
-    public void destroy() {
+    public synchronized void destroy() {
+        /* 生命周期幂等：JsLoader.clear()/Activity.onDestroy 等路径可能重复
+         * destroy/close；重复调用必须直接返回，不能抛异常打断宿主清理流程。 */
+        if (destroyed) return;
         checkSameThread();
-        checkDestroyed();
 
         try {
             callFunctionMap.clear();
@@ -338,6 +340,7 @@ public class QuickJSContext implements Closeable {
     }
 
     public void releaseObjectRecords(boolean needRelease) {
+        if (destroyed) return;
         // 检测是否有未被释放引用的对象，如果有的话，根据计数释放一下
         JSObject globalObj = getGlobalObject();
         JSFunction format = globalObj != null ? globalObj.getJSFunction("format") : null;
