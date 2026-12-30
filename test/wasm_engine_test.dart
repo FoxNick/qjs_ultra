@@ -133,5 +133,83 @@ JSON.stringify(WebAssembly.Module.exports(new WebAssembly.Module(bytes)))
       expect(r,
           '[{"kind":"function","name":"f"}]|true|false');
     });
+
+    test('i64 严格 BigInt 语义（导出返回 BigInt / 传 Number 抛 TypeError）', () {
+      // (module
+      //   (func (export "id") (param i64) (result i64) local.get 0))
+      final r = engine.evaluate('''
+const bytes = new Uint8Array([
+  0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+  0x01,0x06,0x01,0x60,0x01,0x7e,0x01,0x7e,
+  0x03,0x02,0x01,0x00,
+  0x07,0x06,0x01,0x02,0x69,0x64,0x00,0x00,
+  0x0a,0x06,0x01,0x04,0x00,0x20,0x00,0x0b,
+]);
+const id = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.id;
+let rejected = false;
+try { id(7); } catch (e) { rejected = e instanceof TypeError; }
+[id(7n), typeof id(7n), rejected].join(',');
+''');
+      expect(r, '7,bigint,true');
+    });
+
+    test('SIMD v128：i32x4.add + extract_lane', () {
+      // (module (func (export "add") (result i32)
+      //   (i32x4.extract_lane 0 (i32x4.add
+      //     (v128.const i32x4 1 2 3 4) (v128.const i32x4 10 20 30 40)))))
+      final r = engine.evaluate('''
+const bytes = new Uint8Array([
+  0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+  0x01,0x05,0x01,0x60,0x00,0x01,0x7f,
+  0x03,0x02,0x01,0x00,
+  0x07,0x07,0x01,0x03,0x61,0x64,0x64,0x00,0x00,
+  0x0a,0x2e,0x01,0x2c,0x00,
+  0xfd,0x0c, 1,0,0,0, 2,0,0,0, 3,0,0,0, 4,0,0,0,
+  0xfd,0x0c, 10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0,
+  0xfd,0xae,0x01,
+  0xfd,0x1b,0x00,
+  0x0b,
+]);
+new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports.add();
+''');
+      expect(r, 11);
+    });
+
+    test('Global / Table / SharedArrayBuffer / 旧 buffer detach', () {
+      final r = engine.evaluate('''
+const g = new WebAssembly.Global({value: 'i32', mutable: true}, 10);
+g.value = 20;
+const g64 = new WebAssembly.Global({value: 'i64', mutable: true}, 123n);
+
+const mem = new WebAssembly.Memory({initial: 1, maximum: 2, shared: true});
+mem.grow(1);
+const mem2 = new WebAssembly.Memory({initial: 1});
+const oldBuf = mem2.buffer;
+mem2.grow(1);
+
+const fnBytes = new Uint8Array([
+  0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+  0x01,0x05,0x01,0x60,0x00,0x01,0x7f,
+  0x03,0x02,0x01,0x00,
+  0x07,0x05,0x01,0x01,0x66,0x00,0x00,
+  0x0a,0x06,0x01,0x04,0x00,0x41,0x2a,0x0b,
+]);
+const inst = new WebAssembly.Instance(new WebAssembly.Module(fnBytes));
+const table = new WebAssembly.Table({element: 'anyfunc', initial: 2});
+table.set(0, inst.exports.f);
+const oldLen = table.grow(1);
+const got = table.get(0);
+
+[
+  g.value, g64.value === 123n,
+  mem.buffer instanceof SharedArrayBuffer, mem.buffer.byteLength,
+  oldBuf.byteLength, mem2.buffer.byteLength,
+  got(), table.length, oldLen,
+  typeof globalThis.wasm,
+].join(',');
+''');
+      expect(r,
+          '20,true,true,131072,0,131072,42,3,2,undefined');
+    });
   });
 }

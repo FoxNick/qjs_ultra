@@ -527,41 +527,54 @@ void zlib_export_constants(JSContext* ctx, JSValue exports) {
   JS_SetPropertyStr(ctx, exports, "constants", constants);
 }
 
+/* 统一取字节视图：字符串（需 JS_FreeCString，返回 1）/ 二进制（返回 0）。
+ * 旧实现先调 JS_GetArrayBuffer 再调 JS_GetTypedArrayBuffer 探测类型，失败会
+ * 留下 pending TypeError；字符串回退成功时该异常仍挂在 ctx 上污染后续调用。 */
+static int get_buffer_data(JSContext* ctx, JSValueConst val, const uint8_t** data, size_t* len) {
+  if (JS_IsString(val)) {
+    size_t slen = 0;
+    const char *s = JS_ToCStringLen(ctx, &slen, val);
+    if (!s) {
+      return -1;
+    }
+    *data = (const uint8_t*)s;
+    *len = slen;
+    return 1;
+  }
+  qjs_str_t view;
+  if (JS_IsException(qjs_typed_array_data(ctx, val, &view))) {
+    return -1;
+  }
+  *data = view.start;
+  *len = view.length;
+  return 0;
+}
+
 // Implement crc32 utility
 static JSValue js_zlib_crc32(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
   if (argc < 1) {
     return JS_ThrowTypeError(ctx, "crc32 requires at least 1 argument");
   }
 
-  // Get buffer data
-  size_t data_len;
-  uint8_t* data = NULL;
-
-  // Try to get as ArrayBuffer
-  data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, NULL, NULL);
-    if (!JS_IsException(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
-  }
-
-  if (!data) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer or Uint8Array");
+  const uint8_t* data = NULL;
+  size_t data_len = 0;
+  int need_free = get_buffer_data(ctx, argv[0], &data, &data_len);
+  if (need_free < 0) {
+    return JS_EXCEPTION;
   }
 
   // Get initial value if provided
   uint32_t initial = 0;
   if (argc > 1 && !JS_IsUndefined(argv[1])) {
     if (JS_ToUint32(ctx, &initial, argv[1]) < 0) {
+      if (need_free == 1) JS_FreeCString(ctx, (const char*)data);
       return JS_EXCEPTION;
     }
   }
 
   // Calculate CRC32
   uint32_t result = crc32(initial, data, data_len);
+  if (need_free == 1) JS_FreeCString(ctx, (const char*)data);
 
   return JS_NewUint32(ctx, result);
 }
@@ -572,35 +585,25 @@ static JSValue js_zlib_adler32(JSContext* ctx, JSValueConst this_val, int argc, 
     return JS_ThrowTypeError(ctx, "adler32 requires at least 1 argument");
   }
 
-  // Get buffer data
-  size_t data_len;
-  uint8_t* data = NULL;
-
-  // Try to get as ArrayBuffer
-  data = JS_GetArrayBuffer(ctx, &data_len, argv[0]);
-  if (!data) {
-    // Try to get as typed array
-    JSValue buffer = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, NULL, NULL);
-    if (!JS_IsException(buffer)) {
-      data = JS_GetArrayBuffer(ctx, &data_len, buffer);
-      JS_FreeValue(ctx, buffer);
-    }
-  }
-
-  if (!data) {
-    return JS_ThrowTypeError(ctx, "argument must be a Buffer or Uint8Array");
+  const uint8_t* data = NULL;
+  size_t data_len = 0;
+  int need_free = get_buffer_data(ctx, argv[0], &data, &data_len);
+  if (need_free < 0) {
+    return JS_EXCEPTION;
   }
 
   // Get initial value if provided
   uint32_t initial = 1;  // adler32 starts with 1
   if (argc > 1 && !JS_IsUndefined(argv[1])) {
     if (JS_ToUint32(ctx, &initial, argv[1]) < 0) {
+      if (need_free == 1) JS_FreeCString(ctx, (const char*)data);
       return JS_EXCEPTION;
     }
   }
 
   // Calculate Adler-32
   uint32_t result = adler32(initial, data, data_len);
+  if (need_free == 1) JS_FreeCString(ctx, (const char*)data);
 
   return JS_NewUint32(ctx, result);
 }
@@ -618,42 +621,6 @@ void zlib_export_utilities(JSContext* ctx, JSValue exports) {
 
 /* ---- ===== 模块注册（原 zlib_module.c） ===== ---- */
 
-
-// Helper to get buffer data from JSValue
-static int get_buffer_data(JSContext* ctx, JSValueConst val, const uint8_t** data, size_t* len) {
-  size_t size;
-  uint8_t* buf = JS_GetArrayBuffer(ctx, &size, val);
-
-  if (buf) {
-    *data = buf;
-    *len = size;
-    return 0;
-  }
-
-  // Try to get as typed array
-  JSValue buffer = JS_GetTypedArrayBuffer(ctx, val, NULL, NULL, NULL);
-  if (!JS_IsException(buffer)) {
-    buf = JS_GetArrayBuffer(ctx, &size, buffer);
-    JS_FreeValue(ctx, buffer);
-    if (buf) {
-      *data = buf;
-      *len = size;
-      return 0;
-    }
-  }
-  /* 回退到字符串 */
-  buf = JS_ToCStringLen(ctx, &size, val);
-  if (buf) {
-    // 注意：当从字符串获取数据时，buf需要在使用后通过JS_FreeCString释放
-    // 但由于我们返回的是const uint8_t*，调用者需要负责释放
-    *data = buf;
-    *len = size;
-    return 1; // 返回1表示需要释放data
-  }
-
-  JS_ThrowTypeError(ctx, "argument must be a Buffer or Uint8Array");
-  return -1;
-}
 
 // gzipSync implementation
 static JSValue js_zlib_gzip_sync(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {

@@ -556,6 +556,251 @@ test('ES2025: JSON rawJSON / Math.sumPrecise', function () {
     eq(Math.sumPrecise([]), 0, 'sumPrecise empty');
 });
 
+/* ================= 21. 审计回归（泄露/崩溃/异常/数据互通） ================= */
+test('regression: Buffer fill overlap / toJSON / typedarray view / length', function () {
+    var b = Buffer.from([1, 2, 3, 4, 5, 6]);
+    b.fill(b.subarray(0, 3), 1, 4);
+    deepEq(Array.from(b), [1, 1, 2, 3, 5, 6], 'fill overlapping source');
+    var j = Buffer.from([1, 2, 3]).toJSON();
+    eq(j.type, 'Buffer', 'toJSON type');
+    deepEq(j.data, [1, 2, 3], 'toJSON data');
+    var u16 = new Uint16Array([0x0102, 0x0304, 0x0506]);
+    deepEq(Array.from(Buffer.from(u16.subarray(1))), [4, 6], 'typedarray subarray byteOffset');
+    eq(Buffer.from({ length: 1.5 }).length, 1, 'float length truncated');
+    throws(function () { Buffer.from({ length: 1e10 }); }, 'huge length rejects');
+    eq(Buffer.isBuffer(1), false, 'isBuffer primitive false');
+    eq(Buffer.isBuffer({}), false, 'isBuffer object false');
+    eq(1 + 1, 2, 'no stale exception after probes');
+});
+
+test('regression: fs empty base64 / recursive mkdir / withFileTypes / bad data', function () {
+    var root = 'qjs_reg_dir';
+    var dir = root + '/sub';
+    if (fs.existsSync(root)) fs.rmdirSync(root, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
+    var f = dir + '/empty.bin';
+    fs.writeFileSync(f, '', 'base64');
+    eq(fs.readFileSync(f, 'base64'), '', 'empty base64 roundtrip');
+    fs.writeFileSync(f, 'x');
+    throws(function () { fs.writeFileSync(f, 12345); }, 'writeFileSync number throws');
+    fs.writeFileSync(f, 'x');
+    var ents = fs.readdirSync(dir, { withFileTypes: true });
+    eq(ents.length, 1, 'readdir count');
+    eq(ents[0].name, 'empty.bin', 'dirent name');
+    eq(ents[0].isFile(), true, 'dirent isFile');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.rmdirSync(root, { recursive: true });
+    ok(!fs.existsSync(root), 'cleanup');
+});
+
+test('regression: zlib string input + crc32/adler32 string', function () {
+    var gz = zlib.gzip('hello world');
+    eq(Buffer.from(zlib.gunzip(gz)).toString(), 'hello world', 'gzip string roundtrip');
+    eq(zlib.crc32('123456789') >>> 0, 0xCBF43926, 'crc32 string');
+    eq(zlib.adler32('123456789') >>> 0, 0x091E01DE, 'adler32 string');
+    eq(1 + 1, 2, 'no stale exception after string probe');
+});
+
+test('regression: URL setter error propagation / URLSearchParams empty', function () {
+    var u = new URL('https://example.com/');
+    throws(function () { u.port = '99999'; }, 'invalid port setter throws');
+    eq(new URL('https://example.com/').hostname, 'example.com', 'engine usable after throw');
+    var sp = new URLSearchParams({ a: '', b: '2' });
+    eq(sp.get('a'), '', 'empty object value');
+    var arr = Array.from(sp.entries());
+    eq(arr.length, 2, 'entries count');
+    eq(arr[0][0], 'a', 'entries key');
+    eq(arr[0][1], '', 'entries empty value');
+    var sp2 = new URLSearchParams([['x', ''], ['y', '2']]);
+    eq(sp2.get('x'), '', 'array init empty');
+    eq(sp2.get('y'), '2', 'array init value');
+});
+
+test('regression: TextDecoder fallback / encodeInto type error', function () {
+    var td = new TextDecoder('utf-8');
+    eq(td.decode('abc'), 'abc', 'decode string fallback');
+    var te = new TextEncoder();
+    throws(function () { te.encodeInto('x', 'not-binary'); }, 'encodeInto non-binary throws');
+    eq(te.encode('ok').length, 2, 'engine usable after throw');
+});
+
+test('regression: SQLite Buffer blob + empty text', function () {
+    var db = new DataBase(':memory:');
+    db.exec('CREATE TABLE b (v BLOB, t TEXT)');
+    var st = db.prepare('INSERT INTO b (v, t) VALUES (?, ?)');
+    st.run(Buffer.from([1, 2, 3]), '');
+    st.finalize();
+    var row = db.prepare('SELECT v, t FROM b').all()[0];
+    ok(row.v instanceof Uint8Array, 'blob returns Uint8Array');
+    eq(row.v.length, 3, 'blob length');
+    eq(row.v[0], 1, 'blob byte');
+    eq(row.t, '', 'empty text preserved');
+    db.close();
+});
+
+test('regression: WebAssembly validate type / arg count / Table funcref', function () {
+    throws(function () { WebAssembly.validate(123); }, 'validate non-binary throws');
+    throws(function () { WebAssembly.validate('nope'); }, 'validate string throws');
+    eq(WebAssembly.validate(new Uint8Array([0, 1, 2, 3])), false, 'validate bad bytes');
+    eq(1 + 1, 2, 'no stale exception after validate');
+    // (module (func (param i32) (result i32) local.get 0) (export "id" 0))
+    var idmod = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x07, 0x06, 0x01, 0x02, 0x69, 0x64, 0x00, 0x00,
+        0x0a, 0x06, 0x01, 0x04, 0x00, 0x20, 0x00, 0x0b
+    ]);
+    var inst = new WebAssembly.Instance(new WebAssembly.Module(idmod));
+    eq(inst.exports.id(7), 7, 'id(7)');
+    throws(function () { inst.exports.id(); }, 'missing wasm argument throws');
+    eq(inst.exports.id(9), 9, 'engine usable after arg error');
+    var tbl = new WebAssembly.Table({ element: 'anyfunc', initial: 2 });
+    tbl.set(0, inst.exports.id);
+    var got = tbl.get(0);
+    eq(typeof got, 'function', 'table.get returns callable');
+    eq(got(11), 11, 'table.get callable works');
+    tbl.set(0, null);
+    eq(tbl.get(0), null, 'table null slot');
+});
+
+test('regression: WebCrypto JWK alg 对齐 / RSA/EC/HMAC 导入导出 / 空 PBKDF2 密码', function () {
+    var s = crypto.subtle;
+    var hk = s.generateKey({ name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+    var hjwk = s.exportKey('jwk', hk);
+    eq(hjwk.alg, 'HS256', 'HMAC JWK alg');
+    var himp = s.importKey('jwk', hjwk, { name: 'HMAC', hash: 'SHA-256' }, true, ['sign', 'verify']);
+    var msg = new TextEncoder().encode('jwk roundtrip');
+    eq(s.verify('HMAC', himp, s.sign('HMAC', himp, msg), msg), true, 'HMAC JWK roundtrip');
+
+    var rk = s.generateKey({ name: 'RSASSA-PKCS1-v1_5', modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+    var rpub = s.exportKey('jwk', rk.publicKey);
+    var rpriv = s.exportKey('jwk', rk.privateKey);
+    eq(rpub.alg, 'RS256', 'RSA JWK alg');
+    var ripub = s.importKey('jwk', rpub, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['verify']);
+    var ripriv = s.importKey('jwk', rpriv, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, true, ['sign']);
+    eq(s.verify({ name: 'RSASSA-PKCS1-v1_5' }, ripub, s.sign({ name: 'RSASSA-PKCS1-v1_5' }, ripriv, msg), msg), true, 'RSA JWK roundtrip');
+
+    var oak = s.generateKey({ name: 'RSA-OAEP', modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['encrypt', 'decrypt']);
+    eq(s.exportKey('jwk', oak.publicKey).alg, 'RSA-OAEP-256', 'RSA-OAEP JWK alg');
+    var pk = s.generateKey({ name: 'RSA-PSS', modulusLength: 1024,
+        publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' }, true, ['sign', 'verify']);
+    eq(s.exportKey('jwk', pk.publicKey).alg, 'PS256', 'RSA-PSS JWK alg');
+
+    var ek = s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    var ep = s.exportKey('jwk', ek.publicKey);
+    var es = s.exportKey('jwk', ek.privateKey);
+    var eip = s.importKey('jwk', ep, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']);
+    var eis = s.importKey('jwk', es, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign']);
+    eq(s.verify({ name: 'ECDSA', hash: 'SHA-256' }, eip, s.sign({ name: 'ECDSA', hash: 'SHA-256' }, eis, msg), msg), true, 'EC JWK roundtrip');
+
+    var emptyPw = s.importKey('raw', new Uint8Array(0), 'PBKDF2', false, ['deriveBits']);
+    var bits = s.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array(16), iterations: 1 }, emptyPw, 128);
+    eq(bits.byteLength, 16, 'PBKDF2 empty password');
+});
+
+test('regression: cheerio 复合选择器右端约束 / 空集合 / remove 非法选择器 / prop 索引失效', function () {
+    var $ = cheerio.load('<div class="foo"><span class="bar baz">a</span><p class="bar">b</p></div><div id="target" class="old">t</div>');
+    eq($('div.foo span.bar').length, 1, 'complex selector verifies rightmost compound');
+    eq($('div.foo .bar').length, 2, 'descendant class');
+    eq($('.none').parent().length, 0, 'empty parent');
+    eq($('.none').next().length, 0, 'empty next');
+    eq($('.none').prev().length, 0, 'empty prev');
+    eq($('.none').nextAll().length, 0, 'empty nextAll');
+    eq($('.none').parents().length, 0, 'empty parents');
+    eq($('.none').filter(function () { return true; }).length, 0, 'empty filter fn');
+    eq($('.none').not(function () { return true; }).length, 0, 'empty not fn');
+    throws(function () { $('span').remove(':::bad'); }, 'invalid remove selector throws');
+    eq($('span.bar').length, 1, 'nodes not removed on invalid selector');
+    eq($('#target').length, 1, 'index before prop id');
+    $('#target').prop('id', 'renamed');
+    eq($('#renamed').length, 1, 'index dirty after prop id set');
+    eq($('#target').length, 0, 'old id gone');
+    $('#renamed').attr({ title: 'T', 'data-x': '1' });
+    eq($('#renamed').attr('title'), 'T', 'attr batch set');
+    $('#renamed').data({ foo: 'bar' });
+    eq($('#renamed').data('foo'), 'bar', 'data batch set');
+    var longCls = new Array(5000).join('a') + ' b';
+    var $2 = cheerio.load('<div id="c" class="' + longCls + '">x</div>');
+    $2('#c').addClass('newcls');
+    ok($2('#c').hasClass('newcls'), 'addClass long class attr safe');
+    eq($2('#c').text(), 'x', 'text getter');
+    eq($2('#c').prop('textContent'), 'x', 'textContent getter');
+    eq($2.root().text().indexOf('x') >= 0, true, 'root text');
+});
+
+test('regression: Buffer toString 范围/编码 / 空 needle 索引 / 整数读写边界', function () {
+    var br = Buffer.from('hello');
+    eq(br.toString('hex', 1, 3), '656c', 'toString hex range');
+    eq(br.toString('hex', -2), '6c6f', 'toString negative start');
+    eq(br.toString('utf8', 1, 4), 'ell', 'toString utf8 range');
+    eq(br.toString('base64', 0, 3), 'aGVs', 'toString base64 range');
+    throws(function () { Buffer.alloc(0).toString('bogus'); }, 'unknown encoding on empty buffer');
+    eq(Buffer.from('abc').indexOf(''), 0, 'indexOf empty needle');
+    eq(Buffer.from('abc').lastIndexOf(''), 3, 'lastIndexOf empty needle');
+    eq(Buffer.from('abc').lastIndexOf('', 1), 1, 'lastIndexOf empty needle offset');
+    var w = Buffer.alloc(4);
+    eq(w.writeInt8(5), 1, 'writeInt8 default offset');
+    eq(w[0], 5, 'writeInt8 wrote byte');
+    throws(function () { w.readUIntLE(0, 0); }, 'readUIntLE byteLength 0 rejects');
+    throws(function () { w.writeUIntLE(0, 0, 0); }, 'writeUIntLE byteLength 0 rejects');
+    throws(function () { var o = { type: 'Buffer' }; o.data = o; Buffer.from(o); }, 'cyclic Buffer-like throws');
+    eq(Buffer.from('ok').toString(), 'ok', 'buffer usable after errors');
+});
+
+test('regression: WebCrypto PBKDF2/HKDF algorithm / derive 参数校验', function () {
+    var s = crypto.subtle;
+    var enc = new TextEncoder();
+    var k = s.importKey('raw', enc.encode('pw'), 'PBKDF2', false, ['deriveBits']);
+    eq(k.algorithm.name, 'PBKDF2', 'PBKDF2 key.algorithm name');
+    eq(k.algorithm.hash, undefined, 'PBKDF2 key.algorithm no hash');
+    var hk = s.importKey('raw', enc.encode('pw'), 'HKDF', false, ['deriveBits']);
+    eq(hk.algorithm.name, 'HKDF', 'HKDF key.algorithm name');
+    throws(function () {
+        s.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: new Uint8Array(16), iterations: 1 }, k, -8);
+    }, 'negative deriveBits length rejects');
+    throws(function () { s.exportKey('bogus', k); }, 'unknown export format rejects');
+    var ek = s.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveKey', 'deriveBits']);
+    throws(function () {
+        s.deriveKey({ name: 'ECDH', public: ek.publicKey }, ek.privateKey,
+            { name: 'RSA-OAEP', hash: 'SHA-256' }, true, ['encrypt']);
+    }, 'ECDH deriveKey rejects asymmetric target');
+    var dk = s.deriveKey({ name: 'ECDH', public: ek.publicKey }, ek.privateKey,
+        { name: 'AES-GCM', length: 128 }, true, ['encrypt', 'decrypt']);
+    eq(dk.algorithm.name, 'AES-GCM', 'ECDH deriveKey AES works');
+    eq(1 + 1, 2, 'engine usable after webcrypto errors');
+});
+
+test('regression: WebAssembly 导出 global 实时读写 / customSections', function () {
+    var gmod = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00,
+        0x06, 0x06, 0x01, 0x7f, 0x01, 0x41, 0x0a, 0x0b,
+        0x07, 0x0b, 0x02, 0x03, 0x69, 0x6e, 0x63, 0x00, 0x00,
+        0x01, 0x67, 0x03, 0x00,
+        0x0a, 0x0d, 0x01, 0x0b, 0x00, 0x23, 0x00, 0x41, 0x01, 0x6a, 0x24, 0x00,
+        0x23, 0x00, 0x0b
+    ]);
+    var gi = new WebAssembly.Instance(new WebAssembly.Module(gmod));
+    eq(gi.exports.g.value, 10, 'exported global initial value');
+    eq(gi.exports.inc(), 11, 'wasm function updates global');
+    eq(gi.exports.g.value, 11, 'exported global live read after wasm write');
+    gi.exports.g.value = 20;
+    eq(gi.exports.inc(), 21, 'wasm sees JS global write');
+
+    var cmod = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x06, 0x03, 0x66, 0x6f, 0x6f, 0x01, 0x02
+    ]);
+    var cs = WebAssembly.Module.customSections(new WebAssembly.Module(cmod), 'foo');
+    eq(cs.length, 1, 'custom section found');
+    deepEq(Array.from(new Uint8Array(cs[0])), [1, 2], 'custom section payload');
+    eq(WebAssembly.Module.customSections(new WebAssembly.Module(cmod), 'bar').length, 0, 'missing custom section');
+});
+
 /* ================= 摘要 ================= */
 console.log('----------------------------------------');
 console.log('qjs_engine test_all.js: ' + __pass + ' assertions passed');

@@ -86,7 +86,8 @@ static JSValue qjs_buffer_from_string(JSContext *ctx, JSValueConst str,
     JSValueConst encoding);
 static JSValue qjs_buffer_from_typed_array(JSContext *ctx, JSValueConst obj,
     size_t offset, size_t size, size_t bytes, int float32);
-static JSValue qjs_buffer_from_object(JSContext *ctx, JSValueConst obj);
+static JSValue qjs_buffer_from_object(JSContext *ctx, JSValueConst obj,
+    int depth);
 static JSValue qjs_buffer_compare_array(JSContext *ctx, JSValue val1,
     JSValue val2, JSValueConst target_start, JSValueConst target_end,
     JSValueConst source_start, JSValueConst source_end);
@@ -214,33 +215,36 @@ static const JSCFunctionListEntry qjs_buffer_proto[] = {
     JS_CFUNC_DEF("toJSON", 0, qjs_buffer_prototype_to_json),
     JS_CFUNC_DEF("toString", 1, qjs_buffer_prototype_to_string),
     JS_CFUNC_DEF("write", 4, qjs_buffer_prototype_write),
-    JS_CFUNC_MAGIC_DEF("writeInt8", 1, qjs_buffer_prototype_write_int,
+    /* 声明长度必须覆盖函数内读取的所有 argv 下标：QuickJS 只按声明长度
+     * 补 undefined，少声明会导致读越界 argv（writeInt8 读 argv[1]，
+     * writeIntLE 读 argv[2]）。 */
+    JS_CFUNC_MAGIC_DEF("writeInt8", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(1, 1, 1)),
-    JS_CFUNC_MAGIC_DEF("writeUInt8", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUInt8", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(1, 0, 1)),
-    JS_CFUNC_MAGIC_DEF("writeInt16LE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeInt16LE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(2, 1, 1)),
-    JS_CFUNC_MAGIC_DEF("writeUInt16LE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUInt16LE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(2, 0, 1)),
-    JS_CFUNC_MAGIC_DEF("writeInt16BE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeInt16BE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(2, 1, 0)),
-    JS_CFUNC_MAGIC_DEF("writeUInt16BE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUInt16BE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(2, 0, 0)),
-    JS_CFUNC_MAGIC_DEF("writeInt32LE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeInt32LE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(4, 1, 1)),
-    JS_CFUNC_MAGIC_DEF("writeUInt32LE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUInt32LE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(4, 0, 1)),
-    JS_CFUNC_MAGIC_DEF("writeInt32BE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeInt32BE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(4, 1, 0)),
-    JS_CFUNC_MAGIC_DEF("writeUInt32BE", 1, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUInt32BE", 2, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(4, 0, 0)),
-    JS_CFUNC_MAGIC_DEF("writeIntLE", 2, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeIntLE", 3, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(0, 1, 1)),
-    JS_CFUNC_MAGIC_DEF("writeUIntLE", 2, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUIntLE", 3, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(0, 0, 1)),
-    JS_CFUNC_MAGIC_DEF("writeIntBE", 2, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeIntBE", 3, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(0, 1, 0)),
-    JS_CFUNC_MAGIC_DEF("writeUIntBE", 2, qjs_buffer_prototype_write_int,
+    JS_CFUNC_MAGIC_DEF("writeUIntBE", 3, qjs_buffer_prototype_write_int,
                        qjs_buffer_magic(0, 0, 0)),
     JS_CFUNC_MAGIC_DEF("writeFloatLE", 2, qjs_buffer_prototype_write_float,
                        qjs_buffer_magic(4, 1, 1)),
@@ -392,14 +396,33 @@ qjs_buffer_byte_length(JSContext *ctx, JSValueConst this_val, int argc,
     qjs_str_t                    src;
     const qjs_buffer_encoding_t  *encoding;
 
-    if (JS_GetArrayBuffer(ctx, &size, argv[0]) != NULL) {
-        return JS_NewInt32(ctx, size);
+    if (JS_IsArrayBuffer(argv[0]) ||
+        qjs_is_shared_array_buffer(ctx, argv[0])) {
+        if (JS_GetArrayBuffer(ctx, &size, argv[0]) != NULL) {
+            return JS_NewInt32(ctx, size);
+        }
+        /* detached buffer：保留 TypeError，不能继续走字符串分支覆盖错误 */
+        return JS_EXCEPTION;
     }
 
-    ret = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, &size, NULL);
-    if (!JS_IsException(ret)) {
-        JS_FreeValue(ctx, ret);
-        return JS_NewInt32(ctx, size);
+    {
+        int ttype = JS_GetTypedArrayType(argv[0]);
+        if (ttype >= 0) {
+            if (ttype == JS_TYPED_ARRAY_UINT8 ||
+                ttype == JS_TYPED_ARRAY_UINT8C) {
+                size_t n = 0;
+                if (JS_GetUint8Array(ctx, &n, argv[0]) != NULL) {
+                    return JS_NewInt32(ctx, n);
+                }
+                return JS_EXCEPTION;
+            }
+            ret = JS_GetTypedArrayBuffer(ctx, argv[0], NULL, &size, NULL);
+            if (!JS_IsException(ret)) {
+                JS_FreeValue(ctx, ret);
+                return JS_NewInt32(ctx, size);
+            }
+            return JS_EXCEPTION;
+        }
     }
 
     if (!JS_IsString(argv[0])) {
@@ -413,6 +436,9 @@ qjs_buffer_byte_length(JSContext *ctx, JSValueConst this_val, int argc,
     }
 
     src.start = (u_char *) JS_ToCStringLen(ctx, &src.length, argv[0]);
+    if (src.start == NULL) {
+        return JS_EXCEPTION;
+    }
 
     if (encoding->decode_length != NULL) {
         size = encoding->decode_length(ctx, &src);
@@ -442,7 +468,7 @@ qjs_buffer_concat(JSContext *ctx, JSValueConst this_val, int argc,
 {
     u_char     *p;
     size_t     n;
-    JSValue    list, length, val, ret, buffer;
+    JSValue    list, val, ret, buffer;
     uint32_t   i, len, list_len;
     qjs_str_t  buf, dst;
 
@@ -453,18 +479,11 @@ qjs_buffer_concat(JSContext *ctx, JSValueConst this_val, int argc,
                             "\"list\" argument must be an instance of Array");
     }
 
-    length = JS_GetPropertyStr(ctx, list, "length");
-    if (JS_IsException(length)) {
+    /* turbo JS_GetLength：数组长度直读内部长度槽 */
+    if (qjs_get_length_u32(ctx, list, &list_len) != 0) {
         return JS_EXCEPTION;
     }
-
     len = 0;
-    if (JS_ToUint32(ctx, &list_len, length)) {
-        JS_FreeValue(ctx, length);
-        return JS_EXCEPTION;
-    }
-
-    JS_FreeValue(ctx, length);
 
     if (JS_IsUndefined(argv[1])) {
         for (i = 0; i < list_len; i++) {
@@ -591,7 +610,7 @@ qjs_buffer_fill(JSContext *ctx, JSValueConst buffer, JSValueConst fill,
     }
 
     if (src.start >= (dst.start + dst.length)
-        || dst.start >= (dst.start + dst.length))
+        || dst.start >= (src.start + src.length))
     {
         while (offset < end) {
             n = qjs_min(src.length, end - offset);
@@ -619,16 +638,19 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
 {
     int         float32;
     size_t      off, size, bytes;
-    u_char      *buf;
     JSValue     ret, ctor, name, obj, valueOf;
     const char  *str;
 
     if (JS_IsString(argv[0])) {
         return qjs_buffer_from_string(ctx, argv[0], argv[1]);
+    }
 
-    } else if (ret = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &size, &bytes),
-               !JS_IsException(ret))
-    {
+    if (JS_GetTypedArrayType(argv[0]) >= 0) {
+        ret = JS_GetTypedArrayBuffer(ctx, argv[0], &off, &size, &bytes);
+        if (JS_IsException(ret)) {
+            return ret;
+        }
+
         float32 = 0;
 
         if (bytes == 4) {
@@ -644,12 +666,19 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
 
             name = JS_GetPropertyStr(ctx, ctor, "name");
             if (JS_IsException(name)) {
+                JS_FreeValue(ctx, ctor);
                 JS_FreeValue(ctx, ret);
                 return name;
             }
 
             JS_FreeValue(ctx, ctor);
             str = JS_ToCString(ctx, name);
+
+            if (str == NULL) {
+                JS_FreeValue(ctx, name);
+                JS_FreeValue(ctx, ret);
+                return JS_EXCEPTION;
+            }
 
             if (strncmp(str, "Float32Array", 12) == 0) {
                 float32 = 1;
@@ -660,11 +689,18 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
         }
 
         return qjs_buffer_from_typed_array(ctx, ret, off, size, bytes, float32);
+    }
 
-    } else if ((buf = JS_GetArrayBuffer(ctx, &size, argv[0])) != NULL) {
+    if (JS_IsArrayBuffer(argv[0]) ||
+        qjs_is_shared_array_buffer(ctx, argv[0]))
+    {
+        if (JS_GetArrayBuffer(ctx, &size, argv[0]) == NULL) {
+            return JS_EXCEPTION;
+        }
         return qjs_buffer_ctor(ctx, JS_UNDEFINED, argc, argv);
+    }
 
-    } else if (JS_IsObject(argv[0])) {
+    if (JS_IsObject(argv[0])) {
         obj = argv[0];
         valueOf = JS_GetPropertyStr(ctx, obj, "valueOf");
         if (JS_IsException(valueOf)) {
@@ -673,12 +709,13 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
 
         if (JS_IsFunction(ctx, valueOf)) {
             ret = JS_Call(ctx, valueOf, obj, 0, NULL);
-            JS_FreeValue(ctx, valueOf);
             if (JS_IsException(ret)) {
+                JS_FreeValue(ctx, valueOf);
                 return ret;
             }
 
             if (JS_IsString(ret)) {
+                JS_FreeValue(ctx, valueOf);
                 obj = ret;
                 ret = qjs_buffer_from_string(ctx, obj, argv[1]);
                 JS_FreeValue(ctx, obj);
@@ -688,8 +725,9 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
             if (JS_IsObject(ret)
                 && JS_VALUE_GET_PTR(ret) != JS_VALUE_GET_PTR(obj))
             {
+                JS_FreeValue(ctx, valueOf);
                 obj = ret;
-                ret = qjs_buffer_from_object(ctx, obj);
+                ret = qjs_buffer_from_object(ctx, obj, 0);
                 JS_FreeValue(ctx, obj);
                 return ret;
             }
@@ -697,7 +735,8 @@ qjs_buffer_from(JSContext *ctx, JSValueConst this_val, int argc,
             JS_FreeValue(ctx, ret);
         }
 
-        return qjs_buffer_from_object(ctx, obj);
+        JS_FreeValue(ctx, valueOf);
+        return qjs_buffer_from_object(ctx, obj, 0);
     }
 
     JS_ThrowTypeError(ctx, "first argument is not a string "
@@ -712,11 +751,19 @@ qjs_buffer_is_buffer(JSContext *ctx, JSValueConst this_val,
 {
     JSValue proto, buffer_proto, ret;
 
+    /* 非对象直接返回 false：JS_GetPrototype 对原始值会抛异常并留下
+     * pending exception（旧实现每次 isBuffer(1) 都污染 ctx）。 */
+    if (!JS_IsObject(argv[0])) {
+        return JS_FALSE;
+    }
     proto = JS_GetPrototype(ctx, argv[0]);
+    if (JS_IsException(proto)) {
+        JS_FreeValue(ctx, proto);
+        return JS_EXCEPTION;
+    }
     buffer_proto = JS_GetClassProto(ctx, QJS_CORE_CLASS_ID_BUFFER);
 
-    ret = JS_NewBool(ctx, JS_IsObject(argv[0])
-                          && qjs_is_same_value(ctx, proto, buffer_proto));
+    ret = JS_NewBool(ctx, qjs_is_same_value(ctx, proto, buffer_proto));
 
     JS_FreeValue(ctx, buffer_proto);
     JS_FreeValue(ctx, proto);
@@ -809,7 +856,7 @@ qjs_buffer_compare_array(JSContext *ctx, JSValue val1, JSValue val2,
 
     size = qjs_min(src.length, target.length);
 
-    rc = memcmp(src.start, target.start, size);
+    rc = (size > 0) ? memcmp(src.start, target.start, size) : 0;
 
     if (rc != 0) {
         return JS_NewInt32(ctx, (rc < 0) ? -1 : 1);
@@ -980,7 +1027,10 @@ qjs_buffer_prototype_index_of(JSContext *ctx, JSValueConst this_val, int argc,
     length = self.length;
 
     if (last) {
-        from = length - 1;
+        /* 起点用 length（而非 length-1）：空 needle 的 lastIndexOf('')
+         * 需要返回 length（Node 语义），非空 needle 会被后续
+         * min(from, length - str.length) 夹回合法范围。 */
+        from = length;
         to = -1;
         increment = -1;
 
@@ -1126,7 +1176,8 @@ qjs_buffer_prototype_read_float(JSContext *ctx, JSValueConst this_val,
 
     switch (size) {
     case 4:
-        u32 = *((uint32_t *) &self.start[index]);
+        /* 用 packed 读取避免未对齐指针强转 UB（ARM 严格对齐平台 SIGBUS） */
+        u32 = qjs_get_u32(&self.start[index]);
 
         if (swap) {
             u32 = qjs_bswap_u32(u32);
@@ -1138,7 +1189,7 @@ qjs_buffer_prototype_read_float(JSContext *ctx, JSValueConst this_val,
 
     case 8:
     default:
-        u64 = *((uint64_t *) &self.start[index]);
+        u64 = qjs_get_u64(&self.start[index]);
 
         if (swap) {
             u64 = qjs_bswap_u64(u64);
@@ -1183,8 +1234,11 @@ qjs_buffer_prototype_read_int(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
 
-        if (size > 6) {
-            return JS_ThrowRangeError(ctx, "\"byteLength\" must be <= 6");
+        /* size==0 会落入 switch default 按 6 字节读写，而边界检查用的是
+         * size=0（恒通过）→ 越界读写。必须拒绝 0。 */
+        if (size < 1 || size > 6) {
+            return JS_ThrowRangeError(ctx, "\"byteLength\" must be >= 1 and"
+                                      " <= 6");
         }
     }
 
@@ -1350,22 +1404,21 @@ qjs_buffer_prototype_to_json(JSContext *ctx, JSValueConst this_val, int argc,
     if (rc == -1) {
         JS_FreeValue(ctx, obj);
         JS_FreeValue(ctx, data);
-        return ret;
+        return JS_EXCEPTION;
     }
 
+    /* DefinePropertyValueStr 始终消费 data（失败也释放），失败后不可再 free */
     rc = JS_DefinePropertyValueStr(ctx, obj, "data", data, JS_PROP_ENUMERABLE);
     if (rc == -1) {
         JS_FreeValue(ctx, obj);
-        JS_FreeValue(ctx, data);
-        return ret;
+        return JS_EXCEPTION;
     }
 
     for (i = 0; i < src.length; i++) {
         rc = JS_SetPropertyUint32(ctx, data, i, JS_NewInt32(ctx, src.start[i]));
         if (rc == -1) {
             JS_FreeValue(ctx, obj);
-            JS_FreeValue(ctx, data);
-            return ret;
+            return JS_EXCEPTION;
         }
     }
 
@@ -1439,33 +1492,44 @@ qjs_buffer_prototype_to_string(JSContext *ctx, JSValueConst this_val,
      * 负值从末尾计，默认 0 与 buffer.length）。 */
     if ((argc >= 2 && !JS_IsUndefined(argv[1])) ||
         (argc >= 3 && !JS_IsUndefined(argv[2]))) {
-        uint64_t start = 0, end = src.length;
+        int64_t start = 0, end = (int64_t) src.length;
         if (argc >= 2 && !JS_IsUndefined(argv[1])) {
-            if (JS_ToIndex(ctx, &start, argv[1])) {
+            if (JS_ToInt64(ctx, &start, argv[1])) {
                 return JS_EXCEPTION;
+            }
+            if (start < 0) {
+                start += (int64_t) src.length;
             }
         }
         if (argc >= 3 && !JS_IsUndefined(argv[2])) {
-            int64_t e;
-            if (JS_ToInt64(ctx, &e, argv[2])) {
+            if (JS_ToInt64(ctx, &end, argv[2])) {
                 return JS_EXCEPTION;
             }
-            end = (e < 0) ? (int64_t) src.length + e : (uint64_t) e;
+            if (end < 0) {
+                end += (int64_t) src.length;
+            }
         }
-        if (start > src.length) {
-            start = src.length;
+        if (start < 0) {
+            start = 0;
         }
-        if (end > src.length) {
-            end = src.length;
+        if (start > (int64_t) src.length) {
+            start = (int64_t) src.length;
+        }
+        if (end < 0) {
+            end = 0;
+        }
+        if (end > (int64_t) src.length) {
+            end = (int64_t) src.length;
         }
         if (end < start) {
             end = start;
         }
         src.start += start;
         src.length = (size_t) (end - start);
-        return JS_NewStringLen(ctx, (char *) src.start, src.length);
+        /* 不能直接返回原始字节：toString('hex', 1, 3) 等带编码的范围
+         * 查询必须对切片后的 src 继续走下面的编码分支。 */
     }
-    if (JS_IsUndefined(argv[0]) || src.length == 0) {
+    if (JS_IsUndefined(argv[0])) {
         return JS_NewStringLen(ctx, (char *) src.start, src.length);
     }
 
@@ -1474,12 +1538,16 @@ qjs_buffer_prototype_to_string(JSContext *ctx, JSValueConst this_val,
         return JS_EXCEPTION;
     }
 
+    if (src.length == 0) {
+        return JS_NewStringLen(ctx, "", 0);
+    }
+
     if (encoding->encode_length == NULL) {
         return JS_NewStringLen(ctx, (char *) src.start, src.length);
     }
 
     data.length = encoding->encode_length(ctx, &src);
-    data.start = js_malloc(ctx, data.length);
+    data.start = js_malloc(ctx, data.length ? data.length : 1);
     if (qjs_slow_path(data.start == NULL)) {
         JS_ThrowOutOfMemory(ctx);
         return JS_EXCEPTION;
@@ -1554,7 +1622,10 @@ write:
         return buffer;
     }
 
-    (void) qjs_typed_array_data(ctx, buffer, &src);
+    if (JS_IsException(qjs_typed_array_data(ctx, buffer, &src))) {
+        JS_FreeValue(ctx, buffer);
+        return JS_EXCEPTION;
+    }
 
     if (offset > self.length) {
         JS_FreeValue(ctx, buffer);
@@ -1623,8 +1694,10 @@ qjs_buffer_prototype_write_int(JSContext *ctx, JSValueConst this_val,
             return JS_EXCEPTION;
         }
 
-        if (size > 6) {
-            return JS_ThrowRangeError(ctx, "\"byteLength\" must be <= 6");
+        /* 同 read_int：size==0 会走 default 按 6 字节写越界。 */
+        if (size < 1 || size > 6) {
+            return JS_ThrowRangeError(ctx, "\"byteLength\" must be >= 1 and"
+                                      " <= 6");
         }
     }
 
@@ -1895,6 +1968,9 @@ qjs_buffer_from_string(JSContext *ctx, JSValueConst str,
     }
 
     src.start = (u_char *) JS_ToCStringLen(ctx, &src.length, str);
+    if (src.start == NULL) {
+        return JS_EXCEPTION;
+    }
 
     if (encoding->decode_length != NULL) {
         size = encoding->decode_length(ctx, &src);
@@ -1912,12 +1988,14 @@ qjs_buffer_from_string(JSContext *ctx, JSValueConst str,
     ret = qjs_typed_array_data(ctx, buffer, &dst);
     if (JS_IsException(ret)) {
         JS_FreeCString(ctx, (char *) src.start);
+        JS_FreeValue(ctx, buffer);
         return ret;
     }
 
     if (encoding->decode != NULL) {
         if (encoding->decode(ctx, &src, &dst) != 0) {
             JS_FreeCString(ctx, (char *) src.start);
+            JS_FreeValue(ctx, buffer);
             JS_ThrowTypeError(ctx, "failed to decode string");
             return JS_EXCEPTION;
         }
@@ -1975,38 +2053,40 @@ qjs_buffer_from_typed_array(JSContext *ctx, JSValueConst arr_buf,
         break;
 
     case 2:
-        u16 = (uint16_t *) src.start;
+        /* offset 是字节偏移，不能直接当元素下标用（子视图 byteOffset != 0
+         * 时旧实现越界读）；先偏移到元素基址再按元素索引。 */
+        u16 = (uint16_t *) (src.start + offset);
 
         for (i = 0; i < size; i++) {
-            *p++ = u16[offset + i];
+            *p++ = (u_char) u16[i];
         }
 
         break;
 
     case 4:
         if (float32) {
-            f32 = (float *) src.start;
+            f32 = (float *) (src.start + offset);
 
             for (i = 0; i < size; i++) {
-                *p++ = f32[offset + i];
+                *p++ = (u_char) f32[i];
             }
 
             break;
         }
 
-        u32 = (uint32_t *) src.start;
+        u32 = (uint32_t *) (src.start + offset);
 
         for (i = 0; i < size; i++) {
-            *p++ = u32[offset + i];
+            *p++ = (u_char) u32[i];
         }
 
         break;
 
     case 8:
-        f64 = (double *) src.start;
+        f64 = (double *) (src.start + offset);
 
         for (i = 0; i < size; i++) {
-            *p++ = f64[offset + i];
+            *p++ = (u_char) f64[i];
         }
 
         break;
@@ -2019,7 +2099,7 @@ qjs_buffer_from_typed_array(JSContext *ctx, JSValueConst arr_buf,
 
 
 static JSValue
-qjs_buffer_from_object(JSContext *ctx, JSValueConst obj)
+qjs_buffer_from_object(JSContext *ctx, JSValueConst obj, int depth)
 {
     int         v;
     u_char      *p;
@@ -2028,12 +2108,18 @@ qjs_buffer_from_object(JSContext *ctx, JSValueConst obj)
     qjs_str_t   dst;
     const char  *str;
 
+    /* {type:'Buffer', data: self} 等环状对象会无限递归爆栈，限制嵌套深度。 */
+    if (depth > 16) {
+        return JS_ThrowTypeError(ctx, "cyclic Buffer-like object");
+    }
+
     ret = JS_GetPropertyStr(ctx, obj, "length");
     if (JS_IsException(ret)) {
         return ret;
     }
 
     if (JS_IsUndefined(ret)) {
+        JS_FreeValue(ctx, ret);
         ret = JS_GetPropertyStr(ctx, obj, "type");
         if (JS_IsException(ret)) {
             return ret;
@@ -2042,46 +2128,57 @@ qjs_buffer_from_object(JSContext *ctx, JSValueConst obj)
         if (JS_IsString(ret)) {
             str = JS_ToCString(ctx, ret);
             JS_FreeValue(ctx, ret);
-            if (str != NULL) {
-                if (strcmp(str, "Buffer") != 0) {
-                    JS_FreeCString(ctx, str);
-                    goto reject;
-                }
-
-                JS_FreeCString(ctx, str);
-
-                ret = JS_GetPropertyStr(ctx, obj, "data");
-                if (JS_IsException(ret)) {
-                    return ret;
-                }
-
-                if (JS_IsObject(ret)) {
-                    obj = ret;
-                    ret = qjs_buffer_from_object(ctx, obj);
-                    JS_FreeValue(ctx, obj);
-                    return ret;
-                }
+            if (str == NULL) {
+                return JS_EXCEPTION;
             }
+            if (strcmp(str, "Buffer") != 0) {
+                JS_FreeCString(ctx, str);
+                goto reject;
+            }
+            JS_FreeCString(ctx, str);
+
+            ret = JS_GetPropertyStr(ctx, obj, "data");
+            if (JS_IsException(ret)) {
+                return ret;
+            }
+            if (JS_IsObject(ret)) {
+                JSValue inner = ret;
+                ret = qjs_buffer_from_object(ctx, inner, depth + 1);
+                JS_FreeValue(ctx, inner);
+                return ret;
+            }
+            JS_FreeValue(ctx, ret);
+            goto reject;
         }
+        JS_FreeValue(ctx, ret);
+        goto reject;
     }
 
     if (!JS_IsNumber(ret)) {
         JS_FreeValue(ctx, ret);
-reject:
-        JS_ThrowTypeError(ctx, "first argument is not a string "
-                          "or Buffer-like object");
+        goto reject;
+    }
+
+    /* 旧实现用 JS_VALUE_GET_INT 读 length：length 为 double（1.5/1e10）时
+     * 直接读 union 位模式得到垃圾长度 → 超大分配/越界。 */
+    if (JS_ToInt64(ctx, &len, ret) < 0) {
+        JS_FreeValue(ctx, ret);
+        return JS_EXCEPTION;
+    }
+    JS_FreeValue(ctx, ret);
+    if (len < 0 || len > INT32_MAX) {
+        JS_ThrowRangeError(ctx, "invalid array-like length");
         return JS_EXCEPTION;
     }
 
-    len = JS_VALUE_GET_INT(ret);
-
-    buffer = qjs_buffer_alloc(ctx, len);
+    buffer = qjs_buffer_alloc(ctx, (size_t) len);
     if (JS_IsException(buffer)) {
         return buffer;
     }
 
     ret = qjs_typed_array_data(ctx, buffer, &dst);
     if (JS_IsException(ret)) {
+        JS_FreeValue(ctx, buffer);
         return ret;
     }
 
@@ -2090,10 +2187,13 @@ reject:
     for (i = 0; i < len; i++) {
         ret = JS_GetPropertyUint32(ctx, obj, i);
         if (qjs_slow_path(JS_IsException(ret))) {
+            JS_FreeValue(ctx, buffer);
             return ret;
         }
 
         if (qjs_slow_path(JS_ToInt32(ctx, &v, ret))) {
+            JS_FreeValue(ctx, ret);
+            JS_FreeValue(ctx, buffer);
             return JS_EXCEPTION;
         }
 
@@ -2103,6 +2203,11 @@ reject:
     }
 
     return buffer;
+
+reject:
+    JS_ThrowTypeError(ctx, "first argument is not a string "
+                      "or Buffer-like object");
+    return JS_EXCEPTION;
 }
 
 
@@ -2122,6 +2227,9 @@ qjs_buffer_encoding(JSContext *ctx, JSValueConst value, JS_BOOL thrw)
     }
 
     name.start = (u_char *) JS_ToCStringLen(ctx, &name.length, value);
+    if (name.start == NULL) {
+        return NULL;
+    }
 
     for (encoding = &qjs_buffer_encodings[0];
          encoding->name.length != 0;
@@ -2449,10 +2557,13 @@ qjs_buffer_create(JSContext *ctx, u_char *start, size_t size)
 
     ret = qjs_typed_array_data(ctx, buffer, &dst);
     if (JS_IsException(ret)) {
+        JS_FreeValue(ctx, buffer);
         return ret;
     }
 
-    memcpy(dst.start, start, size);
+    if (size != 0) {
+        memcpy(dst.start, start, size);
+    }
 
     return buffer;
 }

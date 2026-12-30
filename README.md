@@ -1,6 +1,6 @@
 # qjs_ultra
 
-**Flutter / Dart 的 QuickJS 引擎包**：自研魔改 QuickJS + 高性能 C 扩展核心，
+**Flutter / Dart 的 QuickJS 引擎包**：QuickJS-Turbo 内核 + 高性能 C 扩展核心，
 纯 Dart + `dart:ffi` 封装，不依赖 Flutter（Flutter app / 纯 Dart CLI / 服务端都可用）。
 同一份引擎同时服务 [DsPlayer](https://github.com/hjdhnx/DsPlayer) 的
 drpy2（TVBox js 源）与 drpy3（声明式源）两类爬虫生态。
@@ -26,10 +26,11 @@ final out = await engine.evaluateAsync('(async () => await fetch(url))()');
   `cheerio`(Lexbor) · `URL`/`URLSearchParams` · `TextEncoder`/`TextDecoder`(含 GBK) ·
   `Buffer` · `crypto`(createHash/HMAC + WebCrypto subtle) · `fs` · `zlib` ·
   `DataBase`(SQLite) · `path` · `WebAssembly`(wasm3) · `atob`/`btoa` · `performance`
-- **原生 WebAssembly**：wasm3 编入 so，`typeof WebAssembly !== 'undefined'`
+- **原生 WebAssembly**：wasm3 编入 so（含 SIMD v128、i64 严格 BigInt、Global/Table/共享内存、buffer detach 语义），`typeof WebAssembly !== 'undefined'`
 - **值转换护栏**：循环引用检测 + 深度 128 / 节点 10 万上限，恶意结构打不爆宿主栈
 - **未处理 rejection 管道**：有界队列收集后台 rejection，`drainUnhandledRejections()` 排空
 - **多引擎共存安全**：回调按 context 注册（per-context），多 isolate / 多引擎互不干扰
+- **QuickJS-Turbo 深度绑定**：QBC v2 lazy bytecode、原生 ASM 解释器 + Baseline JIT、Date 直读、`JS_GetLength`、CClosure 宿主回调、Uint8Array 快路径（Dart FFI 与 Android JNI 两套业务层及 ext 模块共用）
 
 ## 安装
 
@@ -194,7 +195,7 @@ engine.runGC();
 
 | | **qjs_ultra** | flutter_js |
 |---|---|---|
-| 核心栈 | C（魔改 QuickJS + 扩展） | C（quickjs 分支） |
+| 核心栈 | C（QuickJS-Turbo + 扩展） | C（quickjs 分支） |
 | 内置 C 能力 | cheerio/URL/GBK/Buffer/crypto/WebCrypto/fs/zlib/SQLite/wasm3 | 少量 |
 | 原生 WebAssembly | ✅ wasm3 | ❌ |
 | 同步宿主函数 | ✅ | ✅ |
@@ -252,19 +253,26 @@ CI 手动触发时可勾选 `json5` 输入。扩展方法与示例见
 ## 仓库结构
 
 ```
-lib/                               # Dart 包（FFI 绑定 + 引擎封装 + 异步桥）
+lib/                               # Dart FFI 业务层（绑定 + 引擎封装 + 异步桥）
+bridge/quickjs_bridge.c            # Dart FFI 业务层 C ABI（稳定 ABI 层）
+native/cpp/                        # Android JNI 业务层（JNI wrapper，turbo 深度绑定）
+wrapper-android/                   # Android 包装库（Java/JNI 工程，链接 qjs_engine）
+native/quickjs/ext/                # C 扩展模块层（Buffer/HTML/URL/crypto/fs/zlib/SQLite/wasm 等）
+native/quickjs/vm/                 # vendored QuickJS-Turbo 引擎（原生 ASM + Baseline JIT）
 test/                              # 真实引擎测试（engine_test / drpy3_smoke / dual_mode）
-bridge/quickjs_bridge.c            # 对外 C API（稳定 ABI 层）
 CMakeLists.txt                     # 顶层构建：qjs_engine 静态库 + bridge 共享库
-native/quickjs/                    # QuickJS 核心 + 扩展模块 + 第三方库
 docs/quickjs-android-api-docs.html # JS 全局能力权威清单（§23 速查表）
 abi/exports.txt                    # 导出符号基线（ABI 唯一事实源）
 ```
 
+> 业务层不再只有 bridge：Dart FFI（`bridge/` + `lib/`）、Android JNI（`native/cpp/` + `wrapper-android/`）与 C 扩展模块（`native/quickjs/ext/`）均为引擎深度绑定层，统一复用 `ext/include/qjs_turbo_compat.h` 中的 turbo 绑定辅助（QBC v2 lazy bytecode、`QJS_GetDateValue`、`JS_GetLength`、`JS_NewCClosure`、`JS_GetUint8Array` 快路径等）。
+
 ## 许可
 
-本仓采用 **MIT** 协议（见仓根 `LICENSE`）。引擎核心基于
-[QuickJS](https://bellard.org/quickjs/) 官方源码（Fabrice Bellard / Charlie
-Gordon，MIT）改造，本项目补充 Android/嵌入式平台适配、C 扩展模块与 Dart FFI 桥。
+本仓采用 **MIT** 协议（见仓根 `LICENSE`）。引擎核心采用
+[QuickJS-Turbo](https://github.com/rowanellis-113/quickjs-turbo)（quickjs-ng 0.18
+基线 + turbo 优化层，MIT）与 [QuickJS](https://bellard.org/quickjs/) 官方源码
+（Fabrice Bellard / Charlie Gordon，MIT），本项目补充 Android/嵌入式平台适配、
+C 扩展模块与 Dart FFI 桥。
 第三方组件各自遵循原始许可：BoringSSL（OpenSSL + ISC）、lexbor（Apache-2.0）、
-sqlite3（Public Domain）、zlib（zlib）、wasm3（MIT）。
+sqlite3（Public Domain）、zlib（zlib）、wasm3（MIT）、simde（MIT，wasm3 SIMD 后端）。

@@ -1,0 +1,16 @@
+{
+  "scope": "Three original/published/known single-pass return cleanup owners; no captures/constructors/exception admission widening, exact inherited ranges and pop; remove32-cell/no-observer proof limit only",
+  "source_owners": {
+    "tools/arm64/vm/linear_return.py": "d347a03208785a711f930165d3f8fc77e7c005091d1aeb85febd8fdcca13a1ee",
+    "asm/arm64/common/register-call.inc": "ded480581b2407c3b2ed827beee0357025fdf7aab134adf0aceba11aa0f70708",
+    "asm/arm64/common/register-host-return.inc": "3517d03ac25610f06b7d483aff9d55a524af28e7c1061fd0c71219a3b20ec181",
+    "src/common/call/quickjs-interpreter-loop.inc": "008dff05decf1449550fb9410e4c36ed6027347a8774ceda827c6409bf040e2f",
+    "tools/arm64/vm/publication.py": "5620bbb549d670b0e3334ccc8186159641d68a38dee60953bb62d1927a38ada9",
+    "src/common/call/define-method.inc": "8de847ef79eb0395c99bf0ab27896bd71ad3bf0db7a07528e4756651adc6c914",
+    "tools/common/elf/constructors_c.py": "85477b9de3ffafe186e2459b5329f9ae283123ad7a907aaaa2962bd03470fbee"
+  },
+  "protocol": "Detach each consumed slot before release; ascending callee then exact original expanded pop and publication token, then ascending caller pending operands. x23/x24 cursor/end and x28 flags survive typed Free; original state.result owns return across reentry; all pre-consumption declines retain original owner; no partial replay.",
+  "physical_frame_growth": 0,
+  "public_ABI_growth": 0,
+  "private_compiled_fingerprints_updated": false
+}

@@ -2,16 +2,18 @@
 # ext/CMakeLists.txt - 引擎级扩展模块统一静态库构建
 #
 # 目标：libqjs_engine（STATIC）
-#   QuickJS 引擎核心（quickjs.c 等）+ 全部扩展模块（Buffer/zlib/fs/crypto/
-#   webcrypto/sqlite/wasm3/path/HTML/URL/TextCodec）+ wasm3 + sqlite3 + lexbor
+#   QuickJS-Turbo 引擎（native/quickjs/vm 子项目，独立静态库 qjs）
+#   + 全部扩展模块（Buffer/zlib/fs/crypto/webcrypto/sqlite/wasm3/path/
+#   HTML/URL/TextCodec）+ wasm3 + sqlite3 + lexbor
 #
 # 所有模块已集中到 native/quickjs/ext/ 目录，无 JNI / Android 依赖，
-# 由 quickjs.c 的 JS_NewContext（qjs_ext_install_all）自动完成注册。
+# 由宿主创建 context 后调用 qjs_ext_install_all() 完成注册
+# （bridge 的 qjs_new_context 与 JNI wrapper 构造函数已对接）。
 #
 # 用法（任一平台）：
 #   cmake -S native/quickjs/ext -B build -DCMAKE_BUILD_TYPE=Release
 #   cmake --build build
-# 产物：build/libqjs_engine.a（可直接链接的纯静态库）
+# 产物：build/libqjs_engine.a + build/libqjs.a（可直接链接的纯静态库）
 #
 # 头文件使用方 include 路径：native/quickjs/ext/include（qjs_native.h 等）
 # ============================================================================
@@ -23,6 +25,8 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# 静态库最终会链入 quickjs_bridge 共享库 / JNI wrapper，统一开启 PIC
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # ---- 版本号（与根目录构建一致） ----
 file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION.txt" CONFIG_VERSION)
@@ -33,17 +37,28 @@ string(TOLOWER "${CMAKE_SYSTEM_NAME}" JS_PLATFORM)
 add_compile_definitions(JS__PLATFORM="${JS_PLATFORM}")
 
 set(EXT_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+set(QJS_DIR ${EXT_DIR}/..)
+set(QJS_TURBO_VM_DIR ${QJS_DIR}/vm)
 
 # ============================================================================
-# 1. 引擎核心源码（quickjs 本体）
+# 1. 引擎核心：QuickJS-Turbo（vm 子项目，产物静态库 qjs）
+#    - 保持 turbo 自身构建链（core overlay / 原生后端 / 预生成脚本）
+#    - 作为子项目只构建 qjs 静态库，不构建 CLI / 安装规则 / 测试
 # ============================================================================
-set(QJS_CORE_SRC
-    ../cutils.c
-    ../dtoa.c
-    ../libregexp.c
-    ../libunicode.c
-    ../quickjs.c          # 内部调用 qjs_ext_install_all / qjs_ext_free
-)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_CLI_STATIC OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(QJS_BUILD_LIBC OFF CACHE BOOL "" FORCE)
+set(QJS_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+set(QJS_FRAME_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+if(NOT DEFINED QJS_FRAME_BACKEND)
+    set(QJS_FRAME_BACKEND AUTO CACHE STRING "Turbo frame backend (AUTO selects native ASM on supported targets)")
+endif()
+if(NOT DEFINED QJS_UPSTREAM_DIR)
+    set(QJS_UPSTREAM_DIR ${QJS_DIR})
+endif()
+add_subdirectory(${QJS_TURBO_VM_DIR} ${CMAKE_BINARY_DIR}/qjs_turbo EXCLUDE_FROM_ALL)
 
 # ============================================================================
 # 2. 扩展模块源码（ext/modules/，已剥离 JNI 文件）
@@ -53,19 +68,20 @@ file(GLOB EXT_MODULES_SRC
 )
 
 # ---- 可选插件：全局 JSON5（编译期开关）----
-# ON  → 编译 modules/qjs_json5.c 并由 quickjs_ext.cpp 注册 globalThis.JSON5
-# OFF → 源文件不参与编译，二进制里没有该能力（默认）
+# ON  → 由 quickjs_ext.cpp 注册 globalThis.JSON5（JSON5.parse/stringify）
+# OFF → 不注册全局 JSON5（默认）
+# 注意：JSON5 解析器（libpdjson5 + qjs_json5.c 的 parse 实现）始终参与编译，
+#       供 JS_ParseJSON2(..., JS_PARSE_JSON_EXT) 兼容层使用（.json5 模块导入）。
 option(QJS_ENABLE_JSON5 "注入全局 JSON5 扩展（JSON5.parse/stringify）" OFF)
+# JSON5 parser 后端：vendored libpdjson5（Unlicense，完整 JSON5 语法）
+list(APPEND EXT_MODULES_SRC
+    ${EXT_DIR}/third_party/libpdjson5/pdjson5.c
+)
 if(QJS_ENABLE_JSON5)
     add_compile_definitions(QJS_ENABLE_JSON5=1)
-    # JSON5 parser 后端：vendored libpdjson5（Unlicense，完整 JSON5 语法）
-    list(APPEND EXT_MODULES_SRC
-        ${EXT_DIR}/third_party/libpdjson5/pdjson5.c
-    )
     message(STATUS "qjs_engine: JSON5 全局插件已启用（libpdjson5 ${EXT_DIR}/third_party）")
 else()
-    list(FILTER EXT_MODULES_SRC EXCLUDE REGEX "qjs_json5\\.c$")
-    message(STATUS "qjs_engine: JSON5 全局插件未启用（-DQJS_ENABLE_JSON5=ON 可开启）")
+    message(STATUS "qjs_engine: JSON5 全局插件未启用（-DQJS_ENABLE_JSON5=ON 可开启；JS_PARSE_JSON_EXT 仍可用）")
 endif()
 
 # ============================================================================
@@ -84,6 +100,14 @@ set(WASM3_SRC
     ${EXT_DIR}/wasm3/m3_module.c
     ${EXT_DIR}/wasm3/m3_parse.c
 )
+
+# simde 在 m3_compile.c 中使用 #pragma clang loop vectorize(enable)；thin LTO
+# 后端无法向量化时会发 -Wpass-failed 警告，Android NDK 默认的
+# -Wl,--fatal-warnings 会将其升级为链接错误。仅对该 TU 关闭该诊断。
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(${EXT_DIR}/wasm3/m3_compile.c
+        PROPERTIES COMPILE_OPTIONS "-Wno-pass-failed")
+endif()
 
 # ============================================================================
 # 4. 引擎级扩展注册入口（quickjs_ext.cpp，C 链接导出）
@@ -129,7 +153,6 @@ file(GLOB ZLIB_SRC
 # libqjs_engine 静态库
 # ============================================================================
 add_library(qjs_engine STATIC
-    ${QJS_CORE_SRC}
     ${EXT_MODULES_SRC}
     ${EXT_ENTRY_SRC}
     ${WASM3_SRC}
@@ -137,6 +160,9 @@ add_library(qjs_engine STATIC
     ${ZLIB_SRC}
     ${LEXBOR_SRC}
 )
+
+# 引擎核心来自 turbo 的 qjs 静态库（PUBLIC 传递链接与 include 目录）
+target_link_libraries(qjs_engine PUBLIC qjs)
 
 # ---- MinGW 构建下 wasm3 源文件不参与 LTO ----
 # wasm3 的错误码是 const char* 指针变量（m3Err_*），跨翻译单元依赖指针同一性

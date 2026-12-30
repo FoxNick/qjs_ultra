@@ -2,7 +2,7 @@
  * qjs_test_runner.c — qjs_engine 静态库的轻量测试宿主
  *
  * 用法: qjs_test_runner <test.js>
- *  - JS_NewContext 会经 quickjs.c 自动调用 qjs_ext_install_all()，
+ *  - JS_NewContext 之后显式调用 qjs_ext_install_all()，
  *    安装全部扩展模块（Buffer/zlib/fs/crypto/webcrypto/sqlite/wasm/path/HTML/URL/TextCodec）
  *    及 JS 层注入库（console/Date polyfill 等）。
  *  - JS_Eval 执行测试脚本（全局类型），随后循环 JS_ExecutePendingJob
@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "quickjs.h"
+#include "qjs_turbo_compat.h"
 
 static void dump_exception(JSContext *ctx) {
     JSValue exc = JS_GetException(ctx);
@@ -75,6 +76,12 @@ int main(int argc, char **argv) {
     if (!rt) { fprintf(stderr, "JS_NewRuntime failed\n"); return 2; }
     JSContext *ctx = JS_NewContext(rt);
     if (!ctx) { fprintf(stderr, "JS_NewContext failed\n"); return 2; }
+    if (!qjs_ext_install_all(ctx)) {
+        fprintf(stderr, "qjs_ext_install_all failed\n");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 2;
+    }
 
     /* 平台 stdout 注入：console 模块（JS 层）要求 console.stdout 可用 */
     JSValue global = JS_GetGlobalObject(ctx);

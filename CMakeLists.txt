@@ -1,10 +1,12 @@
 # ============================================================================
 # 根 CMakeLists.txt — quickjs_bridge 共享库
 #   - 引擎统一来自 native/quickjs/ext 的自包含静态库 qjs_engine
-#     （QuickJS 核心 + 扩展模块 + wasm3 / sqlite3 / zlib / lexbor / BoringSSL）
+#     （QuickJS-Turbo qjs 静态库 + 扩展模块 + wasm3 / sqlite3 / zlib / lexbor / BoringSSL）
 #   - bridge 层：bridge/quickjs_bridge.c
-#   - libc 层：native/quickjs/quickjs-libc.c（js_module_set_import_meta 等支撑）
+#   - 兼容层：native/quickjs/ext/include/qjs_turbo_compat.h + modules/qjs_compat.c
+#     （JSON5 扩展解析 / import.meta / JS_IsTypedArray / DataView 等）
 # 注意：BoringSSL 源码编译需要 Go 工具链（>= 1.18）；
+#       QuickJS-Turbo 原生后端代码生成需要 Python（>= 3.9）；
 #       可用 -DQJS_USE_BORINGSSL_SOURCE=OFF 切换为系统 OpenSSL/预置头。
 # ============================================================================
 cmake_minimum_required(VERSION 3.15)
@@ -86,7 +88,10 @@ endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Android")
     # 16KB 内存页对齐（Android 15+ 要求）
-    list(APPEND _QJS_LINK_FLAGS -Wl,-z,max-page-size=16384)
+    # --no-fatal-warnings：thin LTO 对 simde 等 #pragma vectorize 失败只报
+    # remark，NDK 默认 --fatal-warnings 会把它升级成链接错误。
+    list(APPEND _QJS_LINK_FLAGS -Wl,-z,max-page-size=16384
+         -Wl,--no-fatal-warnings)
 elseif(WIN32)
     # MinGW：无 -fvisibility 生效面（Windows 默认不导出），去掉 gc-sections 不兼容项
     list(REMOVE_ITEM _QJS_LINK_FLAGS -Wl,--exclude-libs,ALL)

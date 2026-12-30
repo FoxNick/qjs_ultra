@@ -55,7 +55,7 @@ do_android() {
 
     local out="$BUILD_ROOT/android/$abi"
     mkdir -p "$out"
-    find "$bdir" -name 'libqjs_engine*.a' -exec cp {} "$out/" \;
+    find "$bdir" \( -name 'libqjs_engine*.a' -o -name 'libqjs.a' \) -exec cp {} "$out/" \;
     log "Android $abi: 产物 → $out"
 }
 
@@ -71,7 +71,7 @@ do_linux() {
     cmake --build "$bdir" -j "$JOBS"
     local out="$BUILD_ROOT/linux/${preset#linux-}"
     mkdir -p "$out"
-    find "$bdir" -name 'libqjs_engine*.a' -exec cp {} "$out/" \;
+    find "$bdir" \( -name 'libqjs_engine*.a' -o -name 'libqjs.a' \) -exec cp {} "$out/" \;
     log "Linux: 产物 → $out"
 }
 
@@ -96,7 +96,7 @@ do_apple() {
     cmake --build "$bdir" -j "$JOBS" --config Release -- -quiet
     local out="$BUILD_ROOT/apple/$preset"
     mkdir -p "$out"
-    find "$bdir" -name 'libqjs_engine*.a' -exec cp {} "$out/" \;
+    find "$bdir" \( -name 'libqjs_engine*.a' -o -name 'libqjs.a' \) -exec cp {} "$out/" \;
     log "Apple: 产物 → $out"
 }
 
@@ -141,7 +141,7 @@ do_windows_mingw() {
     cmake --build "$bdir" -j "$JOBS"
     local out="$BUILD_ROOT/windows/mingw-x64"
     mkdir -p "$out"
-    find "$bdir" -name 'libqjs_engine*.a' -exec cp {} "$out/" \;
+    find "$bdir" \( -name 'libqjs_engine*.a' -o -name 'libqjs.a' \) -exec cp {} "$out/" \;
     log "Windows MinGW: 产物 → $out"
 }
 

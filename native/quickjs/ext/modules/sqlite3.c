@@ -20,7 +20,9 @@ static void qjs_sqlite3_finalizer(JSRuntime *rt, JSValue val) {
         return;
     }
     if (h->handle) {
-        sqlite3_close(h->handle);
+        /* close_v2 允许存在未 finalize 的 stmt：延迟到 stmt 释放后关闭，
+         * 避免 SQLITE_BUSY 导致整个连接句柄泄漏。 */
+        sqlite3_close_v2(h->handle);
     }
     js_free_rt(rt, h);
 }
@@ -103,16 +105,21 @@ static QJSSqlite3Stmt *qjs_sqlite3_stmt_get(JSContext *ctx, JSValue obj) {
 }
 
 static JSValue qjs_sqlite3_open(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+    if (argc < 1) {
+        return JS_ThrowTypeError(ctx, "sqlite.open requires (name, flags)");
+    }
     const char *db_name = JS_ToCString(ctx, argv[0]);
 
     if (!db_name) {
         return JS_EXCEPTION;
     }
 
-    int flags;
-    if (JS_ToInt32(ctx, &flags, argv[1])) {
-        JS_FreeCString(ctx, db_name);
-        return JS_EXCEPTION;
+    int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+    if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+        if (JS_ToInt32(ctx, &flags, argv[1])) {
+            JS_FreeCString(ctx, db_name);
+            return JS_EXCEPTION;
+        }
     }
 
     sqlite3 *handle = NULL;
@@ -121,6 +128,10 @@ static JSValue qjs_sqlite3_open(JSContext *ctx, JSValue this_val, int argc, JSVa
     JS_FreeCString(ctx, db_name);
 
     if (r != SQLITE_OK) {
+        /* sqlite3_open_v2 失败时 handle 可能已分配，必须关闭释放 */
+        if (handle) {
+            sqlite3_close(handle);
+        }
         return JS_FALSE;
     }
 
@@ -138,6 +149,9 @@ static JSValue qjs_sqlite3_close(JSContext *ctx, JSValue this_val, int argc, JSV
     if (!h) {
         return JS_EXCEPTION;
     }
+    if (!h->handle) {
+        return JS_TRUE;
+    }
 
     int r = sqlite3_close(h->handle);
     if (r != SQLITE_OK) {
@@ -154,6 +168,12 @@ static JSValue qjs_sqlite3_exec(JSContext *ctx, JSValue this_val, int argc, JSVa
 
     if (!h) {
         return JS_EXCEPTION;
+    }
+    if (!h->handle) {
+        return JS_FALSE;
+    }
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "sqlite.exec requires (handle, sql)");
     }
 
     const char *sql = JS_ToCString(ctx, argv[1]);
@@ -178,6 +198,12 @@ static JSValue qjs_sqlite3_prepare(JSContext *ctx, JSValue this_val, int argc, J
 
     if (!h) {
         return JS_EXCEPTION;
+    }
+    if (!h->handle) {
+        return JS_ThrowInternalError(ctx, "Database is closed");
+    }
+    if (argc < 2) {
+        return JS_ThrowTypeError(ctx, "sqlite.prepare requires (handle, sql)");
     }
 
     const char *sql = JS_ToCString(ctx, argv[1]);
@@ -209,6 +235,9 @@ static JSValue qjs_sqlite3_in_transaction(JSContext *ctx, JSValue this_val, int 
     if (!h) {
         return JS_EXCEPTION;
     }
+    if (!h->handle) {
+        return JS_FALSE;
+    }
 
     return JS_NewBool(ctx, !sqlite3_get_autocommit(h->handle));
 }
@@ -224,14 +253,14 @@ static JSValue qjs_sqlite3_stmt_finalize(JSContext *ctx, JSValue this_val, int a
         return JS_UNDEFINED;
     }
 
-    sqlite3_reset(h->stmt);
-
+    /* sqlite3_finalize 无论返回什么错误码都会销毁 stmt 句柄，必须立即
+     * 清空 h->stmt，否则失败路径后续 finalize/finalizer 会二次释放。 */
     int r = sqlite3_finalize(h->stmt);
+    h->stmt = NULL;
+
     if (r != SQLITE_OK) {
         return JS_FALSE;
     }
-
-    h->stmt = NULL;
 
     return JS_TRUE;
 }
@@ -259,6 +288,9 @@ static JSValue qjs_sqlite3_stmt_expand(JSContext *ctx, JSValue this_val, int arg
 
 static JSValue qjs__stmt2obj(JSContext *ctx, QJSSqlite3Stmt *h) {
     JSValue obj = JS_NewObjectProto(ctx, JS_NULL);
+    if (JS_IsException(obj)) {
+        return obj;
+    }
     int count = sqlite3_column_count(h->stmt);
 
     for (int i = 0; i < count; i++) {
@@ -275,13 +307,19 @@ static JSValue qjs__stmt2obj(JSContext *ctx, QJSSqlite3Stmt *h) {
                 break;
             }
             case SQLITE3_TEXT: {
-                value = JS_NewString(ctx, (const char *) sqlite3_column_text(h->stmt, i));
+                const unsigned char *text = sqlite3_column_text(h->stmt, i);
+                int len = sqlite3_column_bytes(h->stmt, i);
+                /* 空串/异常时 column_text 可能返回 NULL；JS_NewString(NULL) 会崩 */
+                value = JS_NewStringLen(ctx, (const char *) (text ? text : (const unsigned char *) ""),
+                                        len > 0 ? (size_t) len : 0);
                 break;
             }
             case SQLITE_BLOB: {
+                const void *blob = sqlite3_column_blob(h->stmt, i);
+                int bytes = sqlite3_column_bytes(h->stmt, i);
                 value = JS_NewUint8ArrayCopy(ctx,
-                                             (uint8_t *) sqlite3_column_blob(h->stmt, i),
-                                             sqlite3_column_bytes(h->stmt, i));
+                                             (const uint8_t *) (blob ? blob : (const void *) ""),
+                                             bytes > 0 ? (size_t) bytes : 0);
                 break;
             }
             default: {
@@ -290,7 +328,10 @@ static JSValue qjs__stmt2obj(JSContext *ctx, QJSSqlite3Stmt *h) {
             }
         }
 
-        JS_DefinePropertyValueStr(ctx, obj, name, value, JS_PROP_C_W_E);
+        if (JS_DefinePropertyValueStr(ctx, obj, name ? name : "", value, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
     }
 
     return obj;
@@ -332,12 +373,12 @@ static JSValue qjs__sqlite3_bind_param(JSContext *ctx, sqlite3_stmt *stmt, int i
             break;
         }
         case JS_TAG_OBJECT: {
-            size_t len = 0;
-            const uint8_t *x = JS_GetUint8Array(ctx, &len, v);
-            if (!x) {
+            /* 统一支持 Buffer/Uint8Array/任意 TypedArray/DataView/ArrayBuffer */
+            qjs_str_t data;
+            if (JS_IsException(qjs_typed_array_data(ctx, v, &data))) {
                 return JS_EXCEPTION;
             }
-            r = sqlite3_bind_blob(stmt, idx, x, len, SQLITE_TRANSIENT);
+            r = sqlite3_bind_blob(stmt, idx, data.start, (int) data.length, SQLITE_TRANSIENT);
             CHECK_RET(r);
             break;
         }
@@ -386,14 +427,11 @@ static JSValue qjs__sqlite3_bind_param(JSContext *ctx, sqlite3_stmt *stmt, int i
 static JSValue qjs__sqlite3_bind_params(JSContext *ctx, sqlite3_stmt *stmt, JSValue params) {
     sqlite3_clear_bindings(stmt);
 
-    if (JS_IsArray(ctx, params)) {
-        JSValue js_length = JS_GetPropertyStr(ctx, params, "length");
-        uint64_t len;
-        if (JS_ToIndex(ctx, &len, js_length)) {
-            JS_FreeValue(ctx, js_length);
+    if (JS_IsArray(params)) {
+        uint32_t len = 0;
+        if (qjs_get_length_u32(ctx, params, &len) != 0) {
             return JS_EXCEPTION;
         }
-        JS_FreeValue(ctx, js_length);
         for (int i = 0; i < len; i++) {
             JSValue v = JS_GetPropertyUint32(ctx, params, i);
             if (JS_IsException(v)) {
@@ -419,6 +457,11 @@ static JSValue qjs__sqlite3_bind_params(JSContext *ctx, sqlite3_stmt *stmt, JSVa
                 return JS_EXCEPTION;
             }
             const char *key = JS_AtomToCString(ctx, patom);
+            if (!key) {
+                JS_FreeValue(ctx, prop);
+                JS_FreePropertyEnum(ctx, ptab, plen);
+                return JS_EXCEPTION;
+            }
             int idx = sqlite3_bind_parameter_index(stmt, key);
             if (idx == 0 || JS_IsException(qjs__sqlite3_bind_param(ctx, stmt, idx, prop))) {
                 if (idx == 0) {
@@ -465,10 +508,21 @@ static JSValue qjs_sqlite3_stmt_all(JSContext *ctx, JSValue this_val, int argc, 
     }
 
     JSValue result = JS_NewArray(ctx);
+    if (JS_IsException(result)) {
+        return result;
+    }
     uint32_t i = 0;
 
     while ((r = sqlite3_step(h->stmt)) == SQLITE_ROW) {
-        JS_DefinePropertyValueUint32(ctx, result, i, qjs__stmt2obj(ctx, h), JS_PROP_C_W_E);
+        JSValue row = qjs__stmt2obj(ctx, h);
+        if (JS_IsException(row)) {
+            JS_FreeValue(ctx, result);
+            return JS_EXCEPTION;
+        }
+        if (JS_DefinePropertyValueUint32(ctx, result, i, row, JS_PROP_C_W_E) < 0) {
+            JS_FreeValue(ctx, result);
+            return JS_EXCEPTION;
+        }
         i++;
     }
 

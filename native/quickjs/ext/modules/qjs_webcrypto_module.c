@@ -384,33 +384,41 @@ static qjs_webcrypto_entry_t qjs_webcrypto_alg_hash[] = {
 };
 
 
+/* JWK "alg" 名称表：必须按 qjs_webcrypto_alg_t 枚举值下标排布。
+ * 旧实现把 RS/PS/RSA-OAEP/HS 四行紧凑放在 0..3，而枚举里
+ * RSA_PKCS1_v1_5=1、RSA_PSS=2、RSA_OAEP=3、HMAC=4，导致 PSS/OAEP
+ * 导出的 alg 错位、HMAC 取到未初始化空行（导出 alg:""）。 */
 static qjs_str_t
-    qjs_webcrypto_alg_name[QJS_ALGORITHM_HMAC + 1][QJS_HASH_MAX] = {
-    {
+    qjs_webcrypto_alg_name[QJS_ALGORITHM_MAX][QJS_HASH_MAX] = {
+    [QJS_ALGORITHM_RSASSA_PKCS1_v1_5] = {
         qjs_null_str,
         qjs_str("RS1"),
         qjs_str("RS256"),
         qjs_str("RS384"),
         qjs_str("RS512"),
     },
-
-    {
+    [QJS_ALGORITHM_RSA_PKCS1_v1_5] = {
+        qjs_str("RSA1_5"),
+        qjs_null_str,
+        qjs_null_str,
+        qjs_null_str,
+        qjs_null_str,
+    },
+    [QJS_ALGORITHM_RSA_PSS] = {
         qjs_null_str,
         qjs_str("PS1"),
         qjs_str("PS256"),
         qjs_str("PS384"),
         qjs_str("PS512"),
     },
-
-    {
+    [QJS_ALGORITHM_RSA_OAEP] = {
         qjs_null_str,
         qjs_str("RSA-OAEP"),
         qjs_str("RSA-OAEP-256"),
         qjs_str("RSA-OAEP-384"),
         qjs_str("RSA-OAEP-512"),
     },
-
-    {
+    [QJS_ALGORITHM_HMAC] = {
         qjs_null_str,
         qjs_str("HS1"),
         qjs_str("HS256"),
@@ -641,6 +649,9 @@ qjs_cipher_pkey(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
     }
 
     ret = qjs_new_array_buffer(cx, dst, outlen);
+    if (JS_IsException(ret)) {
+        js_free(cx, dst);
+    }
 
 fail:
 
@@ -681,16 +692,19 @@ qjs_cipher_aes_gcm(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "iv");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
     if (JS_IsUndefined(value)) {
+        JS_FreeValue(cx, value);
         JS_ThrowTypeError(cx, "AES-GCM algorithm.iv is not provided");
         return JS_EXCEPTION;
     }
 
     ret = qjs_typed_array_data(cx, value, &iv);
     if (JS_IsException(ret)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
@@ -700,14 +714,17 @@ qjs_cipher_aes_gcm(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "tagLength");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
     if (!JS_IsUndefined(value)) {
         if (JS_ToInt64(cx, &taglen, value) < 0) {
+            JS_FreeValue(cx, value);
             return JS_EXCEPTION;
         }
     }
+    JS_FreeValue(cx, value);
 
     if (taglen != 32 && taglen != 64 && taglen != 96 && taglen != 104
         && taglen != 112 && taglen != 120 && taglen != 128)
@@ -761,12 +778,14 @@ qjs_cipher_aes_gcm(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "additionalData");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         goto fail;
     }
 
     if (!JS_IsUndefined(value)) {
         ret = qjs_typed_array_data(cx, value, &aad);
         if (JS_IsException(ret)) {
+            JS_FreeValue(cx, value);
             goto fail;
         }
     }
@@ -821,6 +840,9 @@ qjs_cipher_aes_gcm(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
     }
 
     ret = qjs_new_array_buffer(cx, dst, outlen);
+    if (JS_IsException(ret)) {
+        js_free(cx, dst);
+    }
 
     EVP_CIPHER_CTX_free(ctx);
 
@@ -972,16 +994,19 @@ qjs_cipher_aes_ctr(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "counter");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
     if (JS_IsUndefined(value)) {
+        JS_FreeValue(cx, value);
         JS_ThrowTypeError(cx, "AES-CTR algorithm.counter is not provided");
         return JS_EXCEPTION;
     }
 
     ret = qjs_typed_array_data(cx, value, &iv);
     if (JS_IsException(ret)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
@@ -995,17 +1020,21 @@ qjs_cipher_aes_ctr(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "length");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
     if (JS_IsUndefined(value)) {
+        JS_FreeValue(cx, value);
         JS_ThrowTypeError(cx, "AES-CTR algorithm.length is not provided");
         return JS_EXCEPTION;
     }
 
     if (JS_ToInt64(cx, &length, value) < 0) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
+    JS_FreeValue(cx, value);
 
     if (length == 0 || length > 128) {
         JS_ThrowTypeError(cx, "AES-CTR algorithm.length must be between "
@@ -1124,6 +1153,9 @@ qjs_cipher_aes_ctr(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 done:
 
     ret = qjs_new_array_buffer(cx, dst, len);
+    if (JS_IsException(ret)) {
+        js_free(cx, dst);
+    }
 
 fail:
 
@@ -1177,16 +1209,19 @@ qjs_cipher_aes_cbc(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
 
     value = JS_GetPropertyStr(cx, options, "iv");
     if (JS_IsException(value)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
     if (JS_IsUndefined(value)) {
+        JS_FreeValue(cx, value);
         JS_ThrowTypeError(cx, "AES-CBC algorithm.iv is not provided");
         return JS_EXCEPTION;
     }
 
     ret = qjs_typed_array_data(cx, value, &iv);
     if (JS_IsException(ret)) {
+        JS_FreeValue(cx, value);
         return JS_EXCEPTION;
     }
 
@@ -1247,6 +1282,9 @@ qjs_cipher_aes_cbc(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
     olen += olen2;
 
     ret = qjs_new_array_buffer(cx, dst, olen);
+    if (JS_IsException(ret)) {
+        js_free(cx, dst);
+    }
 
 fail:
 
@@ -1259,22 +1297,42 @@ fail:
 static JSValue
 qjs_export_base64url_bignum(JSContext *cx, const BIGNUM *v, size_t size)
 {
+    JSValue    ret;
     qjs_str_t  src;
-    u_char     buf[512];
+    u_char     buf[512], *dst;
 
     if (size == 0) {
         size = BN_num_bytes(v);
     }
 
-    if (qjs_bn_bn2binpad(v, &buf[0], size) <= 0) {
+    /* 8192-bit RSA 的 n/d 超过 512 字节：大 key 不能写栈缓冲。 */
+    if (size <= sizeof(buf)) {
+        dst = buf;
+
+    } else {
+        dst = js_malloc(cx, size);
+        if (dst == NULL) {
+            return JS_ThrowOutOfMemory(cx);
+        }
+    }
+
+    if (qjs_bn_bn2binpad(v, dst, size) <= 0) {
+        if (dst != buf) {
+            js_free(cx, dst);
+        }
         JS_ThrowInternalError(cx, "qjs_bn_bn2binpad() failed");
         return JS_EXCEPTION;
     }
 
-    src.start = buf;
+    src.start = dst;
     src.length = size;
 
-    return qjs_string_base64url(cx, &src);
+    ret = qjs_string_base64url(cx, &src);
+    if (dst != buf) {
+        js_free(cx, dst);
+    }
+
+    return ret;
 }
 
 
@@ -1290,7 +1348,7 @@ qjs_base64url_bignum_set(JSContext *cx, JSValue jwk, const char *key,
     }
 
     if (JS_DefinePropertyValueStr(cx, jwk, key, value, JS_PROP_C_W_E) < 0) {
-        JS_FreeValue(cx, value);
+        /* DefinePropertyValueStr 始终消费 value（失败也释放） */
         return -1;
     }
 
@@ -1358,7 +1416,15 @@ qjs_export_jwk_rsa(JSContext *cx, qjs_webcrypto_key_t *key)
         }
     }
 
+    if (key->alg->type < 0 || key->alg->type >= QJS_ALGORITHM_MAX ||
+        key->hash < 0 || key->hash >= QJS_HASH_MAX) {
+        goto fail;
+    }
     nm = &qjs_webcrypto_alg_name[key->alg->type][key->hash];
+    if (nm->start == NULL || nm->length == 0) {
+        /* 无对应 JWK alg（如非标准组合）：省略 alg 字段而非写空串 */
+        return jwk;
+    }
 
     alg = JS_NewStringLen(cx, (char *) nm->start, nm->length);
     if (JS_IsException(alg)) {
@@ -1366,7 +1432,6 @@ qjs_export_jwk_rsa(JSContext *cx, qjs_webcrypto_key_t *key)
     }
 
     if (JS_DefinePropertyValueStr(cx, jwk, "alg", alg, JS_PROP_C_W_E) < 0) {
-        JS_FreeValue(cx, alg);
         goto fail;
     }
 
@@ -1528,7 +1593,6 @@ qjs_export_jwk_asymmetric(JSContext *cx, qjs_webcrypto_key_t *key)
 
     if (JS_DefinePropertyValueStr(cx, jwk, "key_ops", ops, JS_PROP_C_W_E) < 0) {
         JS_FreeValue(cx, jwk);
-        JS_FreeValue(cx, ops);
         return JS_EXCEPTION;
     }
 
@@ -1564,20 +1628,29 @@ qjs_export_jwk_oct(JSContext *cx, qjs_webcrypto_key_t *key)
     }
 
     if (JS_DefinePropertyValueStr(cx, jwk, "k", val, JS_PROP_C_W_E) < 0) {
-        JS_FreeValue(cx, val);
         goto fail;
     }
 
     type = key->alg->type;
 
     if (key->alg->type == QJS_ALGORITHM_HMAC) {
-        nm = &qjs_webcrypto_alg_name[type][key->hash];
-        val = JS_NewStringLen(cx, (char *) nm->start, nm->length);
-        if (JS_IsException(val)) {
-            goto fail;
+        if (key->hash <= QJS_HASH_UNSET || key->hash >= QJS_HASH_MAX) {
+            val = JS_UNDEFINED;
+        } else {
+            nm = &qjs_webcrypto_alg_name[type][key->hash];
+            if (nm->start == NULL || nm->length == 0) {
+                val = JS_UNDEFINED;
+            } else {
+                val = JS_NewStringLen(cx, (char *) nm->start, nm->length);
+                if (JS_IsException(val)) {
+                    goto fail;
+                }
+            }
         }
 
-    } else {
+    } else if (type >= QJS_ALGORITHM_AES_GCM
+               && type <= QJS_ALGORITHM_AES_CBC)
+    {
         switch (key->u.s.raw.length) {
         case 16:
         case 24:
@@ -1595,10 +1668,13 @@ qjs_export_jwk_oct(JSContext *cx, qjs_webcrypto_key_t *key)
             val = JS_UNDEFINED;
             break;
         }
+
+    } else {
+        /* PBKDF2/HKDF 等 secret key 无 JWK alg 名称。 */
+        val = JS_UNDEFINED;
     }
 
     if (JS_DefinePropertyValueStr(cx, jwk, "alg", val, JS_PROP_C_W_E) < 0) {
-        JS_FreeValue(cx, val);
         goto fail;
     }
 
@@ -1608,7 +1684,6 @@ qjs_export_jwk_oct(JSContext *cx, qjs_webcrypto_key_t *key)
     }
 
     if (JS_DefinePropertyValueStr(cx, jwk, "key_ops", val, JS_PROP_C_W_E) < 0) {
-        JS_FreeValue(cx, val);
         goto fail;
     }
 
@@ -1679,7 +1754,13 @@ qjs_export_raw_ec(JSContext *cx, qjs_webcrypto_key_t *key)
         return JS_EXCEPTION;
     }
 
-    return qjs_new_array_buffer(cx, dst, size);
+    {
+        JSValue  ret = qjs_new_array_buffer(cx, dst, size);
+        if (JS_IsException(ret)) {
+            js_free(cx, dst);
+        }
+        return ret;
+    }
 }
 
 
@@ -1729,10 +1810,35 @@ qjs_derive_ecdh(JSContext *cx, JSValueConst *argv, int argc, int derive_key,
 
     JS_FreeValue(cx, value);
 
+    if (length < 0 || (length % 8) != 0) {
+        JS_ThrowTypeError(cx, "invalid derived bit length");
+        goto fail;
+    }
+
     dkey = NULL;
     length /= 8;
 
     if (derive_key) {
+        switch (dalg->type) {
+        case QJS_ALGORITHM_AES_GCM:
+        case QJS_ALGORITHM_AES_CTR:
+        case QJS_ALGORITHM_AES_CBC:
+            if (length != 16 && length != 32) {
+                JS_ThrowTypeError(cx, "deriveKey \"%s\" length must be "
+                                  "128 or 256", qjs_algorithm_string(dalg));
+                goto fail;
+            }
+            break;
+
+        case QJS_ALGORITHM_HMAC:
+            break;
+
+        default:
+            JS_ThrowTypeError(cx, "not implemented deriveKey: \"%s\"",
+                              qjs_algorithm_string(dalg));
+            goto fail;
+        }
+
         ret = qjs_key_usage(cx, argv[4], &usage);
         if (JS_IsException(ret)) {
             goto fail;
@@ -1856,6 +1962,9 @@ qjs_derive_ecdh(JSContext *cx, JSValueConst *argv, int argc, int derive_key,
 
     } else {
         result = qjs_new_array_buffer(cx, k, length);
+        if (JS_IsException(result)) {
+            js_free(cx, k);
+        }
     }
 
     return result;
@@ -1940,10 +2049,16 @@ qjs_webcrypto_derive(JSContext *cx, JSValueConst this_val, int argc,
     }
 
     if (JS_ToInt64(cx, &length, ret) < 0) {
+        JS_FreeValue(cx, ret);
         return JS_EXCEPTION;
     }
 
     JS_FreeValue(cx, ret);
+
+    if (length < 0 || (length % 8) != 0) {
+        JS_ThrowTypeError(cx, "invalid derived bit length");
+        return JS_EXCEPTION;
+    }
 
     dkey = NULL;
     length /= 8;
@@ -1992,7 +2107,7 @@ qjs_webcrypto_derive(JSContext *cx, JSValueConst this_val, int argc,
         dkey = JS_GetOpaque(dkey_value, QJS_CORE_CLASS_ID_WEBCRYPTO_KEY);
     }
 
-    k = js_malloc(cx, length);
+    k = js_malloc(cx, length ? length : 1);
     if (k == NULL) {
         JS_ThrowOutOfMemory(cx);
         return JS_EXCEPTION;
@@ -2028,11 +2143,13 @@ qjs_webcrypto_derive(JSContext *cx, JSValueConst this_val, int argc,
         }
 
         if (JS_IsUndefined(ret)) {
+            JS_FreeValue(cx, ret);
             JS_ThrowTypeError(cx, "PBKDF2 algorithm.iterations is not provided");
             goto fail;
         }
 
         if (JS_ToInt64(cx, &iterations, ret) < 0) {
+            JS_FreeValue(cx, ret);
             goto fail;
         }
 
@@ -2162,6 +2279,9 @@ free:
     } else {
 
         ret = qjs_new_array_buffer(cx, k, length);
+        if (JS_IsException(ret)) {
+            js_free(cx, k);
+        }
     }
 
     return ret;
@@ -2213,6 +2333,9 @@ qjs_webcrypto_digest(JSContext *cx, JSValueConst this_val, int argc,
     }
 
     ret = qjs_new_array_buffer(cx, dst, olen);
+    if (JS_IsException(ret)) {
+        js_free(cx, dst);
+    }
 
     return ret;
 }
@@ -2230,6 +2353,9 @@ qjs_webcrypto_export_key(JSContext *cx, JSValueConst this_val, int argc,
     qjs_webcrypto_key_format_t  fmt;
 
     fmt = qjs_key_format(cx, argv[0]);
+    if (fmt == QJS_KEY_FORMAT_UNKNOWN) {
+        return JS_EXCEPTION;
+    }
 
     key = JS_GetOpaque2(cx, argv[1], QJS_CORE_CLASS_ID_WEBCRYPTO_KEY);
     if (key == NULL) {
@@ -2452,8 +2578,10 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
         }
 
         if (JS_ToInt32(cx, &n, ret) < 0) {
+            JS_FreeValue(cx, ret);
             goto fail;
         }
+        JS_FreeValue(cx, ret);
 
         ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
         if (ctx == NULL) {
@@ -2510,6 +2638,7 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
 
         if (JS_SetPropertyStr(cx, obj, "privateKey", key) < 0) {
             key = JS_UNDEFINED;  /* SetPropertyStr 已消费 key */
+            JS_FreeValue(cx, obj);
             goto fail;
         }
 
@@ -2517,6 +2646,7 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
 
         if (JS_SetPropertyStr(cx, obj, "publicKey", keypub) < 0) {
             keypub = JS_UNDEFINED;  /* SetPropertyStr 已消费 keypub */
+            JS_FreeValue(cx, obj);
             goto fail;
         }
 
@@ -2595,6 +2725,7 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
 
         if (JS_SetPropertyStr(cx, obj, "privateKey", key) < 0) {
             key = JS_UNDEFINED;  /* SetPropertyStr 已消费 key */
+            JS_FreeValue(cx, obj);
             goto fail;
         }
 
@@ -2602,6 +2733,7 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
 
         if (JS_SetPropertyStr(cx, obj, "publicKey", keypub) < 0) {
             keypub = JS_UNDEFINED;  /* SetPropertyStr 已消费 keypub */
+            JS_FreeValue(cx, obj);
             goto fail;
         }
 
@@ -2633,8 +2765,10 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
             }
 
             if (JS_ToInt32(cx, &n, ret) < 0) {
+                JS_FreeValue(cx, ret);
                 goto fail;
             }
+            JS_FreeValue(cx, ret);
 
             wkey->u.s.raw.length = n / 8;
 
@@ -2702,6 +2836,7 @@ qjs_import_base64url_bignum(JSContext *cx, JSValue value)
 
     if (decoded.length > sizeof(buf)) {
         JS_ThrowRangeError(cx, "JWK key too long: %zu > 512", decoded.length);
+        JS_FreeCString(cx, (char *) data.start);
         return NULL;
     }
 
@@ -2756,31 +2891,47 @@ fail0:
         JS_FreeValue(cx, d);
         JS_ThrowTypeError(cx, "Invalid JWK RSA key");
         return NULL;
+
+fail_err:
+        JS_FreeValue(cx, n);
+        JS_FreeValue(cx, e);
+        JS_FreeValue(cx, d);
+        return NULL;
     }
 
     key->u.a.privat = JS_IsString(d);
 
     val = JS_GetPropertyStr(cx, jwk, "key_ops");
-    if (!JS_IsException(val) && !JS_IsUndefined(val)) {
+    if (JS_IsException(val)) {
+        goto fail_err;
+    }
+
+    if (!JS_IsUndefined(val)) {
         ret = qjs_key_usage(cx, val, &usage);
         JS_FreeValue(cx, val);
         if (JS_IsException(ret)) {
-            goto fail0;
+            goto fail_err;
         }
 
         if ((key->usage & usage) != key->usage) {
             JS_ThrowTypeError(cx, "Key operations and usage mismatch");
             goto fail0;
         }
+
+    } else {
+        JS_FreeValue(cx, val);
     }
 
     ret = JS_GetPropertyStr(cx, jwk, "alg");
-    if (!JS_IsException(ret) && !JS_IsUndefined(ret)) {
+    if (JS_IsException(ret)) {
+        goto fail_err;
+    }
+
+    if (!JS_IsUndefined(ret)) {
         alg.start = (u_char *) JS_ToCStringLen(cx, &alg.length, ret);
         JS_FreeValue(cx, ret);
         if (alg.start == NULL) {
-            JS_ThrowOutOfMemory(cx);
-            goto fail0;
+            goto fail_err;
         }
 
         for (w = &qjs_webcrypto_alg_hash[0]; w->name.length != 0; w++) {
@@ -2791,14 +2942,18 @@ fail0:
         }
 
         JS_FreeCString(cx, (char *) alg.start);
+
+    } else {
+        JS_FreeValue(cx, ret);
     }
 
     if (key->extractable) {
         ret = JS_GetPropertyStr(cx, jwk, "ext");
-        if (!JS_IsException(ret)
-            && !JS_IsUndefined(ret)
-            && !JS_ToBool(cx, ret))
-        {
+        if (JS_IsException(ret)) {
+            goto fail_err;
+        }
+
+        if (!JS_IsUndefined(ret) && !JS_ToBool(cx, ret)) {
             JS_FreeValue(cx, ret);
             JS_ThrowTypeError(cx, "JWK RSA is not extractable");
             goto fail0;
@@ -2939,24 +3094,27 @@ fail1:
     JS_FreeValue(cx, dp);
     JS_FreeValue(cx, dq);
     JS_FreeValue(cx, qi);
+    p = q = dp = dq = qi = JS_UNDEFINED;
 
 done:
 
-    JS_FreeValue(cx, n);
-    JS_FreeValue(cx, e);
-    JS_FreeValue(cx, d);
-
     pkey = EVP_PKEY_new();
     if (pkey == NULL) {
+        qjs_webcrypto_error(cx, "EVP_PKEY_new() failed");
         goto fail;
     }
 
     if (!EVP_PKEY_set1_RSA(pkey, rsa)) {
+        qjs_webcrypto_error(cx, "EVP_PKEY_set1_RSA() failed");
         EVP_PKEY_free(pkey);
         goto fail;
     }
 
     RSA_free(rsa);
+
+    JS_FreeValue(cx, n);
+    JS_FreeValue(cx, e);
+    JS_FreeValue(cx, d);
 
     return pkey;
 
@@ -3018,30 +3176,44 @@ fail0:
         JS_FreeValue(cx, d);
         JS_ThrowTypeError(cx, "Invalid JWK EC key");
         return NULL;
+
+fail_err:
+        JS_FreeValue(cx, x);
+        JS_FreeValue(cx, y);
+        JS_FreeValue(cx, d);
+        return NULL;
     }
 
     key->u.a.privat = JS_IsString(d);
 
     val = JS_GetPropertyStr(cx, jwk, "key_ops");
-    if (!JS_IsException(val) && !JS_IsUndefined(val)) {
+    if (JS_IsException(val)) {
+        goto fail_err;
+    }
+
+    if (!JS_IsUndefined(val)) {
         ret = qjs_key_usage(cx, val, &usage);
         JS_FreeValue(cx, val);
         if (JS_IsException(ret)) {
-            goto fail0;
+            goto fail_err;
         }
 
         if ((key->usage & usage) != key->usage) {
             JS_ThrowTypeError(cx, "Key operations and usage mismatch");
             goto fail0;
         }
+
+    } else {
+        JS_FreeValue(cx, val);
     }
 
     if (key->extractable) {
         ret = JS_GetPropertyStr(cx, jwk, "ext");
-        if (!JS_IsException(ret)
-            && !JS_IsUndefined(ret)
-            && !JS_ToBool(cx, ret))
-        {
+        if (JS_IsException(ret)) {
+            goto fail_err;
+        }
+
+        if (!JS_IsUndefined(ret) && !JS_ToBool(cx, ret)) {
             JS_FreeValue(cx, ret);
             JS_ThrowTypeError(cx, "JWK EC is not extractable");
             goto fail0;
@@ -3053,12 +3225,15 @@ fail0:
     curve = 0;
 
     ret = JS_GetPropertyStr(cx, jwk, "crv");
-    if (!JS_IsException(ret) && !JS_IsUndefined(ret)) {
+    if (JS_IsException(ret)) {
+        goto fail_err;
+    }
+
+    if (!JS_IsUndefined(ret)) {
         name.start = (u_char *) JS_ToCStringLen(cx, &name.length, ret);
         JS_FreeValue(cx, ret);
         if (name.start == NULL) {
-            JS_ThrowOutOfMemory(cx);
-            goto fail0;
+            goto fail_err;
         }
 
         for (e = &qjs_webcrypto_curve[0]; e->name.length != 0; e++) {
@@ -3069,6 +3244,9 @@ fail0:
         }
 
         JS_FreeCString(cx, (char *) name.start);
+
+    } else {
+        JS_FreeValue(cx, ret);
     }
 
     if (curve != key->u.a.curve) {
@@ -3248,6 +3426,7 @@ qjs_import_jwk_oct(JSContext *cx, JSValue jwk, qjs_webcrypto_key_t *key)
 
     val = JS_GetPropertyStr(cx, jwk, "k");
     if (JS_IsException(val) || !JS_IsString(val)) {
+        JS_FreeValue(cx, val);
         JS_ThrowTypeError(cx, "Invalid JWK oct key");
         return JS_EXCEPTION;
     }
@@ -3262,7 +3441,7 @@ qjs_import_jwk_oct(JSContext *cx, JSValue jwk, qjs_webcrypto_key_t *key)
     size = qjs_base64url_decode_length(cx, &b64);
 
     key->u.s.raw.length = size;
-    key->u.s.raw.start = js_malloc(cx, size);
+    key->u.s.raw.start = js_malloc(cx, size ? size : 1);
     if (key->u.s.raw.start == NULL) {
         JS_FreeCString(cx, (char *) b64.start);
         JS_ThrowOutOfMemory(cx);
@@ -3330,7 +3509,11 @@ done:
     JS_FreeCString(cx, (char *) alg.start);
 
     val = JS_GetPropertyStr(cx, jwk, "key_ops");
-    if (!JS_IsException(val) && !JS_IsUndefined(val)) {
+    if (JS_IsException(val)) {
+        return JS_EXCEPTION;
+    }
+
+    if (!JS_IsUndefined(val)) {
         ret = qjs_key_usage(cx, val, &usage);
         JS_FreeValue(cx, val);
         if (JS_IsException(ret)) {
@@ -3341,14 +3524,18 @@ done:
             JS_ThrowTypeError(cx, "Key operations and usage mismatch");
             return JS_EXCEPTION;
         }
+
+    } else {
+        JS_FreeValue(cx, val);
     }
 
     if (key->extractable) {
         val = JS_GetPropertyStr(cx, jwk, "ext");
-        if (!JS_IsException(val)
-            && !JS_IsUndefined(val)
-            && !JS_ToBool(cx, val))
-        {
+        if (JS_IsException(val)) {
+            return JS_EXCEPTION;
+        }
+
+        if (!JS_IsUndefined(val) && !JS_ToBool(cx, val)) {
             JS_FreeValue(cx, val);
             JS_ThrowTypeError(cx, "JWK oct is not extractable");
             return JS_EXCEPTION;
@@ -3667,14 +3854,16 @@ qjs_webcrypto_import_key(JSContext *cx, JSValueConst this_val, int argc,
                 goto fail;
             }
 
-            wkey->u.s.raw.start = js_malloc(cx, key_data.length);
+            wkey->u.s.raw.start = js_malloc(cx, key_data.length ? key_data.length : 1);
             if (wkey->u.s.raw.start == NULL) {
                 JS_ThrowOutOfMemory(cx);
                 goto fail;
             }
 
             wkey->u.s.raw.length = key_data.length;
-            memcpy(wkey->u.s.raw.start, key_data.start, key_data.length);
+            if (key_data.length > 0) {
+                memcpy(wkey->u.s.raw.start, key_data.start, key_data.length);
+            }
 
         } else {
             /* QJS_KEY_FORMAT_JWK. */
@@ -3722,14 +3911,16 @@ qjs_webcrypto_import_key(JSContext *cx, JSValueConst this_val, int argc,
     case QJS_ALGORITHM_PBKDF2:
     case QJS_ALGORITHM_HKDF:
     default:
-        wkey->u.s.raw.start = js_malloc(cx, key_data.length);
+        wkey->u.s.raw.start = js_malloc(cx, key_data.length ? key_data.length : 1);
         if (wkey->u.s.raw.start == NULL) {
             JS_ThrowOutOfMemory(cx);
             goto fail;
         }
 
         wkey->u.s.raw.length = key_data.length;
-        memcpy(wkey->u.s.raw.start, key_data.start, key_data.length);
+        if (key_data.length > 0) {
+            memcpy(wkey->u.s.raw.start, key_data.start, key_data.length);
+        }
         break;
     }
 
@@ -3836,6 +4027,7 @@ qjs_convert_der_to_p1363(JSContext *cx, EVP_PKEY *pkey, const u_char *der,
 
     n = qjs_ec_rs_size(pkey);
     if (n == 0) {
+        qjs_webcrypto_error(cx, "cannot determine EC group order size");
         return -1;
     }
 
@@ -3847,6 +4039,7 @@ qjs_convert_der_to_p1363(JSContext *cx, EVP_PKEY *pkey, const u_char *der,
 
     ec_sig = d2i_ECDSA_SIG(NULL, &der, der_len);
     if (ec_sig == NULL) {
+        qjs_webcrypto_error(cx, "d2i_ECDSA_SIG() failed");
         goto fail;
     }
 
@@ -3934,15 +4127,19 @@ qjs_convert_p1363_to_der(JSContext *cx, EVP_PKEY *pkey, u_char *p1363,
         goto fail;
     }
 
-    *pout = data;
-    len = i2d_ECDSA_SIG(ec_sig, &data);
-
-    if (len < 0) {
-        js_free(cx, data);
-        qjs_webcrypto_error(cx, "i2d_ECDSA_SIG() failed");
-        goto fail;
+    {
+        /* i2d_ECDSA_SIG 会推进指针：必须用临时指针，失败时才能释放原始
+         * 分配块；成功后才把所有权交给 *pout。 */
+        u_char  *p = data;
+        len = i2d_ECDSA_SIG(ec_sig, &p);
+        if (len < 0) {
+            js_free(cx, data);
+            qjs_webcrypto_error(cx, "i2d_ECDSA_SIG() failed");
+            goto fail;
+        }
     }
 
+    *pout = data;
     *out_len = len;
 
     ECDSA_SIG_free(ec_sig);
@@ -4211,7 +4408,7 @@ fail:
         EVP_PKEY_CTX_free(pctx);
     }
 
-    if (dst != NULL) {
+    if (dst != NULL && dst != (u_char *) &m[0]) {
         js_free(cx, dst);
     }
 
@@ -4316,6 +4513,7 @@ qjs_webcrypto_key_algorithm(JSContext *cx, JSValueConst this_val)
         if (JS_DefinePropertyValueStr(cx, ret, "name", hash, JS_PROP_C_W_E)
             < 0)
         {
+            JS_FreeValue(cx, ret);
             JS_FreeValue(cx, obj);
             return JS_EXCEPTION;
         }
@@ -4355,6 +4553,12 @@ qjs_webcrypto_key_algorithm(JSContext *cx, JSValueConst this_val)
         group = EC_KEY_get0_group(qjs_pkey_get_ec_key(key->u.a.pkey));
         name = qjs_algorithm_curve_name(EC_GROUP_get_curve_name(group));
 
+        if (name->length == 0) {
+            JS_ThrowTypeError(cx, "unsupported EC curve");
+            JS_FreeValue(cx, obj);
+            return JS_EXCEPTION;
+        }
+
         ret = JS_NewStringLen(cx, (const char *) name->start, name->length);
         if (JS_IsException(ret)) {
             JS_FreeValue(cx, obj);
@@ -4371,8 +4575,7 @@ qjs_webcrypto_key_algorithm(JSContext *cx, JSValueConst this_val)
         break;
 
     case QJS_ALGORITHM_HMAC:
-    default:
-         /* HmacKeyGenParams */
+        /* HmacKeyGenParams */
 
         hash = JS_NewString(cx, qjs_algorithm_hash_name(key->hash));
         if (JS_IsException(hash)) {
@@ -4387,6 +4590,11 @@ qjs_webcrypto_key_algorithm(JSContext *cx, JSValueConst this_val)
             return JS_EXCEPTION;
         }
 
+        break;
+
+    default:
+        /* PBKDF2/HKDF 等仅含 name 字段，避免 hash 未设置时传 NULL 给
+         * JS_NewString。 */
         break;
     }
 
@@ -4488,6 +4696,7 @@ qjs_webcrypto_key_make(JSContext *cx, qjs_webcrypto_algorithm_t *alg,
 
     k = js_mallocz(cx, sizeof(qjs_webcrypto_key_t));
     if (k == NULL) {
+        JS_FreeValue(cx, key);
         return JS_ThrowOutOfMemory(cx);
     }
 
@@ -4790,11 +4999,11 @@ qjs_algorithm_hash_name(qjs_webcrypto_hash_t hash)
 
     for (e = &qjs_webcrypto_hash[0]; e->name.length != 0; e++) {
         if (e->value == hash) {
-            break;
+            return (const char *) e->name.start;
         }
     }
 
-    return (const char *) e->name.start;
+    return "";
 }
 
 
@@ -4884,8 +5093,8 @@ qjs_key_ops(JSContext *cx, unsigned mask)
             }
 
             if (JS_SetPropertyUint32(cx, ops, i++, value) < 0) {
+                /* JS_SetPropertyUint32 失败也会消费 value，不可重复释放。 */
                 JS_FreeValue(cx, ops);
-                JS_FreeValue(cx, value);
                 return JS_EXCEPTION;
             }
         }
@@ -5048,7 +5257,12 @@ int qjs_webcrypto_install_global(JSContext *cx, JSValueConst global_obj)
 
     /* ---------- 2. 拿到或创建 globalThis.crypto ---------- */
 
+    bool crypto_owned = false;
     crypto_obj = JS_GetPropertyStr(cx, global_obj, "crypto");
+    if (JS_IsException(crypto_obj)) {
+        return -1;
+    }
+
     if (JS_IsUndefined(crypto_obj) || JS_IsNull(crypto_obj)) {
         /* 不存在则新建 */
         JS_FreeValue(cx, crypto_obj);
@@ -5057,9 +5271,12 @@ int qjs_webcrypto_install_global(JSContext *cx, JSValueConst global_obj)
             return -1;
         }
         if (JS_SetPropertyStr(cx, global_obj, "crypto", crypto_obj) < 0) {
-            JS_FreeValue(cx, crypto_obj);
+            /* SetPropertyStr 消费 crypto_obj（失败也释放） */
             return -1;
         }
+        /* SetPropertyStr 成功时所有权已转给 global_obj.crypto：
+         * 不能再 FreeValue（旧实现导致 global.crypto 悬空 UAF）。 */
+        crypto_owned = true;
     }
 
     /* ---------- 3. 把 webcrypto API 追加到 crypto 上 ---------- */
@@ -5067,6 +5284,8 @@ int qjs_webcrypto_install_global(JSContext *cx, JSValueConst global_obj)
                                qjs_webcrypto_export,
                                qjs_nitems(qjs_webcrypto_export));
 
-    JS_FreeValue(cx, crypto_obj);
+    if (!crypto_owned) {
+        JS_FreeValue(cx, crypto_obj);
+    }
     return 0;
 }

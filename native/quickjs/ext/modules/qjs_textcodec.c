@@ -37,6 +37,7 @@ static lxb_codepoint_t *qjs_str_to_codepoints(JSContext *ctx,
     lxb_codepoint_t *cps = (lxb_codepoint_t *)malloc(sizeof(lxb_codepoint_t) * (len + 1));
     if (!cps) {
         JS_FreeCString(ctx, str);
+        JS_ThrowOutOfMemory(ctx);
         return NULL;
     }
 
@@ -98,7 +99,7 @@ static JSValue qjs_codepoints_to_str(JSContext *ctx,
     size_t buf_size = count * 4 + 1;
     char *buf = (char *)malloc(buf_size);
     if (!buf)
-        return JS_EXCEPTION;
+        return JS_ThrowOutOfMemory(ctx);
 
     size_t pos = 0;
     for (size_t i = 0; i < count; i++) {
@@ -138,18 +139,19 @@ static JSValue qjs_textencoder_ctor(JSContext *ctx, JSValueConst new_target,
     /* 解析自定义编码名称 */
     if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
         const char *label = JS_ToCString(ctx, argv[0]);
-        if (label) {
-            const lxb_encoding_data_t *enc_data =
-                lxb_encoding_data_by_name((const lxb_char_t *)label, strlen(label));
-            if (enc_data) {
-                encoding = enc_data->encoding;
-            } else {
-                JSValue err = JS_ThrowTypeError(ctx, "TextEncoder: unknown encoding '%s'", label);
-                JS_FreeCString(ctx, label);
-                return err;
-            }
-            JS_FreeCString(ctx, label);
+        if (!label) {
+            return JS_EXCEPTION;
         }
+        const lxb_encoding_data_t *enc_data =
+            lxb_encoding_data_by_name((const lxb_char_t *)label, strlen(label));
+        if (enc_data) {
+            encoding = enc_data->encoding;
+        } else {
+            JSValue err = JS_ThrowTypeError(ctx, "TextEncoder: unknown encoding '%s'", label);
+            JS_FreeCString(ctx, label);
+            return err;
+        }
+        JS_FreeCString(ctx, label);
     }
 
     /* Use the prototype from new_target for inheritance */
@@ -177,8 +179,15 @@ static JSValue qjs_textencoder_encode(JSContext *ctx, JSValueConst this_val,
     /* 获取目标编码 */
     int enc_int = LXB_ENCODING_UTF_8;
     JSValue enc_val = JS_GetPropertyStr(ctx, this_val, "_encoding");
-    if (!JS_IsException(enc_val) && !JS_IsUndefined(enc_val)) {
-        JS_ToInt32(ctx, &enc_int, enc_val);
+    if (JS_IsException(enc_val)) {
+        JS_FreeValue(ctx, enc_val);
+        return JS_EXCEPTION;
+    }
+    if (!JS_IsUndefined(enc_val)) {
+        if (JS_ToInt32(ctx, &enc_int, enc_val) < 0) {
+            JS_FreeValue(ctx, enc_val);
+            return JS_EXCEPTION;
+        }
     }
     JS_FreeValue(ctx, enc_val);
 
@@ -291,8 +300,15 @@ static JSValue qjs_textencoder_encodeInto(JSContext *ctx, JSValueConst this_val,
     /* 获取目标编码 */
     int enc_int = LXB_ENCODING_UTF_8;
     JSValue enc_val = JS_GetPropertyStr(ctx, this_val, "_encoding");
-    if (!JS_IsException(enc_val) && !JS_IsUndefined(enc_val)) {
-        JS_ToInt32(ctx, &enc_int, enc_val);
+    if (JS_IsException(enc_val)) {
+        JS_FreeValue(ctx, enc_val);
+        return JS_EXCEPTION;
+    }
+    if (!JS_IsUndefined(enc_val)) {
+        if (JS_ToInt32(ctx, &enc_int, enc_val) < 0) {
+            JS_FreeValue(ctx, enc_val);
+            return JS_EXCEPTION;
+        }
     }
     JS_FreeValue(ctx, enc_val);
 
@@ -411,28 +427,43 @@ static JSValue qjs_textdecoder_ctor(JSContext *ctx, JSValueConst new_target,
     td.fatal = 0;
     td.ignoreBOM = 0;
 
-    if (argc >= 1) {
+    if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
         const char *label = JS_ToCString(ctx, argv[0]);
-        if (label) {
-            const lxb_encoding_data_t *enc_data =
-                lxb_encoding_data_by_name((const lxb_char_t *)label, strlen(label));
-            if (enc_data) {
-                td.encoding = enc_data->encoding;
-            }
-            JS_FreeCString(ctx, label);
+        if (!label) {
+            return JS_EXCEPTION;
         }
+        const lxb_encoding_data_t *enc_data =
+            lxb_encoding_data_by_name((const lxb_char_t *)label, strlen(label));
+        if (enc_data) {
+            td.encoding = enc_data->encoding;
+        }
+        JS_FreeCString(ctx, label);
     }
 
     if (argc >= 2 && JS_IsObject(argv[1])) {
         JSValue fatal_val = JS_GetPropertyStr(ctx, argv[1], "fatal");
+        if (JS_IsException(fatal_val)) {
+            JS_FreeValue(ctx, fatal_val);
+            return JS_EXCEPTION;
+        }
         if (!JS_IsUndefined(fatal_val)) {
-            JS_ToInt32(ctx, &td.fatal, fatal_val);
+            if (JS_ToInt32(ctx, &td.fatal, fatal_val) < 0) {
+                JS_FreeValue(ctx, fatal_val);
+                return JS_EXCEPTION;
+            }
         }
         JS_FreeValue(ctx, fatal_val);
 
         JSValue bom_val = JS_GetPropertyStr(ctx, argv[1], "ignoreBOM");
+        if (JS_IsException(bom_val)) {
+            JS_FreeValue(ctx, bom_val);
+            return JS_EXCEPTION;
+        }
         if (!JS_IsUndefined(bom_val)) {
-            JS_ToInt32(ctx, &td.ignoreBOM, bom_val);
+            if (JS_ToInt32(ctx, &td.ignoreBOM, bom_val) < 0) {
+                JS_FreeValue(ctx, bom_val);
+                return JS_EXCEPTION;
+            }
         }
         JS_FreeValue(ctx, bom_val);
     }
@@ -461,11 +492,25 @@ static JSValue qjs_textdecoder_decode(JSContext *ctx, JSValueConst this_val,
 {
     int enc_int = 0, fatal = 0;
     JSValue enc_val = JS_GetPropertyStr(ctx, this_val, "_encoding");
-    JS_ToInt32(ctx, &enc_int, enc_val);
+    if (JS_IsException(enc_val)) {
+        JS_FreeValue(ctx, enc_val);
+        return JS_EXCEPTION;
+    }
+    if (JS_ToInt32(ctx, &enc_int, enc_val) < 0) {
+        JS_FreeValue(ctx, enc_val);
+        return JS_EXCEPTION;
+    }
     JS_FreeValue(ctx, enc_val);
 
     JSValue fatal_val = JS_GetPropertyStr(ctx, this_val, "_fatal");
-    JS_ToInt32(ctx, &fatal, fatal_val);
+    if (JS_IsException(fatal_val)) {
+        JS_FreeValue(ctx, fatal_val);
+        return JS_EXCEPTION;
+    }
+    if (JS_ToInt32(ctx, &fatal, fatal_val) < 0) {
+        JS_FreeValue(ctx, fatal_val);
+        return JS_EXCEPTION;
+    }
     JS_FreeValue(ctx, fatal_val);
 
     lxb_encoding_t encoding = (lxb_encoding_t)enc_int;
@@ -482,6 +527,12 @@ static JSValue qjs_textdecoder_decode(JSContext *ctx, JSValueConst this_val,
             input = data_info.start;
             input_len = data_info.length;
         } else {
+            /* 探测失败会挂 TypeError（非二进制或 detached）：这里回退按字符串
+             * 处理，必须先清掉 pending 异常，避免残留异常串到后续调用。 */
+            if (JS_HasException(ctx)) {
+                JSValue exc = JS_GetException(ctx);
+                JS_FreeValue(ctx, exc);
+            }
             /* Try as string */
             size_t slen;
             const char *s = JS_ToCStringLen(ctx, &slen, argv[0]);

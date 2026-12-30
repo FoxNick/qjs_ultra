@@ -360,10 +360,15 @@ qjs_errno_string(int errnum)
 /* ===== 以下内容自 qjs.c 并入 ===== */
 
 
-static void
-js_array_buffer_free(JSRuntime *rt, void *opaque, void *ptr)
+static void *
+js_array_buffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
 {
-    js_free_rt(rt, ptr);
+    (void) opaque;
+    if (size == 0) {
+        js_free_rt(rt, ptr);
+        return NULL;
+    }
+    return js_realloc_rt(rt, ptr, size);
 }
 
 
@@ -423,20 +428,34 @@ qjs_to_bytes(JSContext *ctx, qjs_bytes_t *bytes, JSValueConst value)
         return (bytes->start != NULL) ? 0 : -1;
     }
 
-    /* 2. TypedArray → 获取底层 ArrayBuffer 的数据指针 */
-    if (JS_IsTypedArray(value)) {
-        ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
-        if (!JS_IsException(ab)) {
-            bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, ab);
-            JS_FreeValue(ctx, ab);
-            if (bytes->start != NULL) {
+    /* 2. TypedArray → 获取底层数据指针（Uint8Array 走 turbo 零开销快路径） */
+    {
+        int ttype = JS_GetTypedArrayType(value);
+        if (ttype >= 0) {
+            if (ttype == JS_TYPED_ARRAY_UINT8 || ttype == JS_TYPED_ARRAY_UINT8C) {
+                size_t size = 0;
+                uint8_t *p = JS_GetUint8Array(ctx, &size, value);
+                if (p == NULL) {
+                    return -1;
+                }
                 bytes->tag = JS_TAG_OBJECT;
-                bytes->start += byte_offset;
-                bytes->length = byte_length;
+                bytes->start = p;
+                bytes->length = size;
                 return 0;
             }
+            ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
+            if (!JS_IsException(ab)) {
+                bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, ab);
+                JS_FreeValue(ctx, ab);
+                if (bytes->start != NULL) {
+                    bytes->tag = JS_TAG_OBJECT;
+                    bytes->start += byte_offset;
+                    bytes->length = byte_length;
+                    return 0;
+                }
+            }
+            return -1;
         }
-        return -1;
     }
 
     /* 3. DataView → 获取底层 ArrayBuffer 的数据指针 */
@@ -456,7 +475,7 @@ qjs_to_bytes(JSContext *ctx, qjs_bytes_t *bytes, JSValueConst value)
     }
 
     /* 4. ArrayBuffer / SharedArrayBuffer → 直接获取数据指针 */
-    if (JS_IsArrayBuffer(value)) {
+    if (JS_IsArrayBuffer(value) || qjs_is_shared_array_buffer(ctx, value)) {
         bytes->start = JS_GetArrayBuffer(ctx, &bytes->length, value);
         if (bytes->start != NULL) {
             bytes->tag = JS_TAG_OBJECT;
@@ -501,20 +520,33 @@ qjs_typed_array_data(JSContext *ctx, JSValueConst value, qjs_str_t *data)
      * data->start 指向 JS 管理的内存，调用者无需释放。
      */
 
-    /* 1. TypedArray → 获取底层 ArrayBuffer */
-    if (JS_IsTypedArray(value)) {
-        ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
-        if (JS_IsException(ab)) {
-            return JS_EXCEPTION;
+    /* 1. TypedArray → 获取底层数据指针（Uint8Array/Buffer 走 turbo 零开销快路径） */
+    {
+        int ttype = JS_GetTypedArrayType(value);
+        if (ttype >= 0) {
+            if (ttype == JS_TYPED_ARRAY_UINT8 || ttype == JS_TYPED_ARRAY_UINT8C) {
+                size_t size = 0;
+                uint8_t *p = JS_GetUint8Array(ctx, &size, value);
+                if (p == NULL) {
+                    return JS_EXCEPTION;
+                }
+                data->start = p;
+                data->length = size;
+                return JS_UNDEFINED;
+            }
+            ab = JS_GetTypedArrayBuffer(ctx, value, &byte_offset, &byte_length, NULL);
+            if (JS_IsException(ab)) {
+                return JS_EXCEPTION;
+            }
+            data->start = JS_GetArrayBuffer(ctx, &data->length, ab);
+            JS_FreeValue(ctx, ab);
+            if (data->start == NULL) {
+                return JS_EXCEPTION;
+            }
+            data->start += byte_offset;
+            data->length = byte_length;
+            return JS_UNDEFINED;
         }
-        data->start = JS_GetArrayBuffer(ctx, &data->length, ab);
-        JS_FreeValue(ctx, ab);
-        if (data->start == NULL) {
-            return JS_EXCEPTION;
-        }
-        data->start += byte_offset;
-        data->length = byte_length;
-        return JS_UNDEFINED;
     }
 
     /* 2. DataView → 获取底层 ArrayBuffer */
@@ -534,7 +566,7 @@ qjs_typed_array_data(JSContext *ctx, JSValueConst value, qjs_str_t *data)
     }
 
     /* 3. ArrayBuffer / SharedArrayBuffer → 直接获取数据指针 */
-    if (JS_IsArrayBuffer(value)) {
+    if (JS_IsArrayBuffer(value) || qjs_is_shared_array_buffer(ctx, value)) {
         data->start = JS_GetArrayBuffer(ctx, &data->length, value);
         if (data->start == NULL) {
             return JS_EXCEPTION;
@@ -542,7 +574,9 @@ qjs_typed_array_data(JSContext *ctx, JSValueConst value, qjs_str_t *data)
         return JS_UNDEFINED;
     }
 
-    /* 非二进制数据类型 */
+    /* 非二进制数据类型：必须挂 TypeError，否则调用方返回 JS_EXCEPTION 时
+     * ctx 无 pending 异常（引擎拿到空异常，错误信息丢失）。 */
+    JS_ThrowTypeError(ctx, "value is not a TypedArray, DataView or ArrayBuffer");
     return JS_EXCEPTION;
 }
 
@@ -550,7 +584,7 @@ qjs_typed_array_data(JSContext *ctx, JSValueConst value, qjs_str_t *data)
 JSValue
 qjs_new_array_buffer(JSContext *cx, uint8_t *src, size_t len)
 {
-    return JS_NewArrayBuffer(cx, src, len, js_array_buffer_free, NULL, 0);
+    return JS_NewArrayBuffer(cx, src, len, 0, js_array_buffer_realloc, NULL, 0);
 }
 
 JSValue
@@ -684,7 +718,9 @@ qjs_promise_result(JSContext *cx, JSValue result)
     if (JS_EnqueueJob(cx, qjs_promise_fill_trampoline, 2, arguments) < 0) {
         JS_FreeValue(cx, promise);
         JS_FreeValue(cx, callbacks[is_error]);
-        JS_FreeValue(cx, result);
+        /* arguments[1] 在 is_error 时是 JS_GetException 取出的新引用，
+         * 与 result(JS_EXCEPTION 哨兵) 不同；必须释放它避免泄漏。 */
+        JS_FreeValue(cx, arguments[1]);
         return JS_EXCEPTION;
     }
 
@@ -694,5 +730,5 @@ qjs_promise_result(JSContext *cx, JSValue result)
     return promise;
 }
 
-/* js_module_set_import_meta 已在 quickjs/quickjs.c 中实现（5 参数版本），
+/* js_module_set_import_meta 的 5 参数兼容实现位于 modules/qjs_compat.c，
  * 无需在此重复定义。 */

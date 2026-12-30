@@ -35,6 +35,9 @@ abstract class QjsTag {
   static const null_ = 2;
   static const undefined = 3;
   static const exception = 6;
+  /// quickjs-ng/turbo 的小 BigInt 立即数 tag（值直接编码在 union 中，
+  /// 仍需按 BigInt 转十进制文本，不能落 default 丢成 null）。
+  static const shortBigInt = 7;
   static const float64 = 8;
 }
 

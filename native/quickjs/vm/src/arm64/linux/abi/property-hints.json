@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "target": "Linux AArch64 LE LP64/glibc/GCC",
+  "source_owners": {
+    "tools/common/c_extract/own_bytecode_c.py": "64591c7719f45be62abd598375e67bdbeb934f4c169f8f9a4d03dbe81b63c6d1",
+    "tools/common/elf/property_family_c.py": "6fd5f854b2622799b73745789e3330f5a80b065917280a823762bad2ed697e17",
+    "tools/arm64/workers/property_hints.py": "4a1e8be27707721cade912baee341ae358b30d0d7a175974352b8d3d6a1827f6",
+    "asm/arm64/common/register-property-hints.inc": "28a79ad79fa55ef14a8179c914471c50062cead87ea4c2b7a4270fe73d2f8d73",
+    "asm/arm64/common/register-property-ic.inc": "d2b2cccbfc791cede89d41274ed3a5e3e413ede31e2a646a1c11144fa909299e",
+    "asm/arm64/common/register-ops.inc": "90a544912a6fa446407980bc6d45494760f9cb74484c5b4b7fdeae7635eb9f72",
+    "src/common/property/property-ic.h": "b174978381ad9330ee5155349579b5996b2a3372d3e517f24eda0bc0e38c8af5",
+    "src/common/property/property-ic.inc": "c25336ef8182cf204d3dc894a9184f68b102e9aa20d55aae4022b455f2b45bfe"
+  },
+  "lifetime": "Exact two original bytecode producer/free owners;bounded zeroed tail and monotonic optional-reservation failure",
+  "native": "Current own descriptor slot validation;original no-hint hash when disabled or length>2048;original four-way borrowed live-slot PIC",
+  "target_atomic": "Actual AAPCS64 C11 acquire/release lock and seq_cst StoreLoad barrier",
+  "new_frame_fields": 0,
+  "new_state_fields": 0,
+  "new_strong_roots": 0,
+  "hardware_performance_qualified": false
+}

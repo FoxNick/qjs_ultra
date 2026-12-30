@@ -31,6 +31,7 @@ class JsFunctionRef {
   void close() {
     if (_closed) return;
     _closed = true;
+    _engine._openFunctionRefs.remove(this);
     _engine._bridge
       ..freeValue(_engine._ctxPointer, _slot)
       ..freeSlot(_slot);
@@ -82,7 +83,17 @@ class QuickjsEngine implements JsEngine {
     );
 
     _bridge.installModuleLoader(_rt);
+
+    // 热路径复用槽位：Date 读取与二进制提取不触发 JS 回调（不可重入），
+    // 复用固定指针省去每个对象 3 次 malloc/free（_objectToDart 高频路径）。
+    _dateScratch = malloc<Double>();
+    _bytesOutScratch = malloc<Pointer<Uint8>>();
+    _bytesLenScratch = malloc<Int32>();
   }
+
+  late final Pointer<Double> _dateScratch;
+  late final Pointer<Pointer<Uint8>> _bytesOutScratch;
+  late final Pointer<Int32> _bytesLenScratch;
 
   final QjsBridge _bridge;
   final JsEngineConfig _config;
@@ -162,7 +173,36 @@ class QuickjsEngine implements JsEngine {
   }
 
   /// 计算 UTF-8 编码后的字节长度（C 桥按字节读取字符串）。
-  static int _utf8Len(String s) => utf8.encode(s).length;
+  ///
+  /// 直接扫描 UTF-16 码元统计，不分配中间 Uint8List（旧实现
+  /// `utf8.encode(s).length` 每次求值都额外分配整段字节数组，
+  /// 与 `toNativeUtf8()` 构成双份编码/分配）。语义与 utf8.encode 一致：
+  /// 孤立代理项按 U+FFFD（3 字节）计。
+  static int _utf8Len(String s) {
+    var n = 0;
+    final len = s.length;
+    for (var i = 0; i < len; i++) {
+      final c = s.codeUnitAt(i);
+      if (c < 0x80) {
+        n += 1;
+      } else if (c < 0x800) {
+        n += 2;
+      } else if (c >= 0xD800 && c <= 0xDBFF) {
+        if (i + 1 < len) {
+          final d = s.codeUnitAt(i + 1);
+          if (d >= 0xDC00 && d <= 0xDFFF) {
+            n += 4;
+            i++;
+            continue;
+          }
+        }
+        n += 3;
+      } else {
+        n += 3;
+      }
+    }
+    return n;
+  }
 
   Object? _eval(String script, String fileName, int flags) => _runGuarded(() {
         final scriptPtr = script.toNativeUtf8();
@@ -203,20 +243,29 @@ class QuickjsEngine implements JsEngine {
   /// 提前清除（B 退出清掉 A 的截止期，A 失去保护；A 的到期截止期
   /// 打断无辜的 B）。收敛后「单段同步 JS ≤ timeoutMs」，整条异步链
   /// 的墙钟交还给宿主（DaoBox 解析预算等由 await 的组织方控制）。
+  int _guardDepth = 0;
+
   T _runGuarded<T>(T Function() body) {
     final timeout = _config.timeoutMs;
-    final useDeadline = timeout != null && timeout > 0;
+    final useDeadline = timeout != null && timeout > 0 && _guardDepth == 0;
     if (useDeadline) {
       _deadlineActive = true;
       _bridge.setDeadline(
           _rt, DateTime.now().millisecondsSinceEpoch + timeout);
     }
+    _guardDepth++;
     try {
       return body();
     } finally {
-      if (useDeadline) {
+      _guardDepth--;
+      // 嵌套调用（如 _callSlot → _callRaw）只在最外层设置/清除截止期：
+      // 旧实现内层退出即 setDeadline(0) 并置 _deadlineActive=false，
+      // 导致外层后续 JS 段失去超时保护且异常分类误判。
+      if (_guardDepth == 0) {
+        if (useDeadline) {
+          _bridge.setDeadline(_rt, 0);
+        }
         _deadlineActive = false;
-        _bridge.setDeadline(_rt, 0);
       }
     }
   }
@@ -271,9 +320,11 @@ class QuickjsEngine implements JsEngine {
           if (rc != 0) {
             throw _takeException();
           }
-          final bytes = copyNativeBuffer(bufPtr.value, lenPtr.value);
-          _bridge.freeBuffer(bufPtr.value.cast());
-          return bytes;
+          try {
+            return copyNativeBuffer(bufPtr.value, lenPtr.value);
+          } finally {
+            _bridge.freeBuffer(bufPtr.value.cast());
+          }
         } finally {
           malloc
             ..free(srcPtr)
@@ -287,8 +338,10 @@ class QuickjsEngine implements JsEngine {
   Object? executeBytecode(Uint8List bytecode, {String? fileName}) {
     _checkDisposed();
     return _runGuarded(() {
-      final buf = malloc<Uint8>(bytecode.length);
-      buf.asTypedList(bytecode.length).setAll(0, bytecode);
+      final buf = malloc<Uint8>(bytecode.isEmpty ? 1 : bytecode.length);
+      if (bytecode.isNotEmpty) {
+        buf.asTypedList(bytecode.length).setAll(0, bytecode);
+      }
       final out = _newSlot();
       try {
         final rc = _bridge.evalBytecode(_ctxPointer, buf, bytecode.length, out);
@@ -319,6 +372,7 @@ class QuickjsEngine implements JsEngine {
       final rc = _bridge.registerFunction(_ctxPointer, namePtr, id);
       if (rc != 0) {
         _hostFunctions.remove(id);
+        _clearException();
         throw StateError('注册宿主函数 $name 失败');
       }
     } finally {
@@ -411,15 +465,17 @@ class QuickjsEngine implements JsEngine {
       _bridge.getGlobal(_ctxPointer, global);
       final namePtr = name.toNativeUtf8();
       try {
-        _bridge.getProp(_ctxPointer, global, namePtr, value);
+        final rc = _bridge.getProp(_ctxPointer, global, namePtr, value);
+        if (rc != 0) throw _takeException();
       } finally {
         malloc.free(namePtr);
       }
-      final result = _jsToDart(value, _Conv());
+      return _jsToDart(value, _Conv());
+    } finally {
+      // freeValue 必须在 finally：_jsToDart 抛异常时旧实现会泄漏
+      // value/global 两个 JSValue 引用。
       _bridge.freeValue(_ctxPointer, value);
       _bridge.freeValue(_ctxPointer, global);
-      return result;
-    } finally {
       _bridge.freeSlot(value);
       _bridge.freeSlot(global);
     }
@@ -435,7 +491,8 @@ class QuickjsEngine implements JsEngine {
       _bridge.getGlobal(_ctxPointer, global);
       final namePtr = name.toNativeUtf8();
       try {
-        _bridge.setProp(_ctxPointer, global, namePtr, v);
+        final rc = _bridge.setProp(_ctxPointer, global, namePtr, v);
+        if (rc != 0) throw _takeException();
       } finally {
         malloc.free(namePtr);
       }
@@ -535,11 +592,10 @@ class QuickjsEngine implements JsEngine {
       if (rc != 0) {
         throw _takeException();
       }
-      final result = _jsToDart(out, _Conv());
-      _bridge.freeValue(_ctxPointer, out);
-      return result;
+      return _jsToDart(out, _Conv());
     } finally {
       malloc.free(ptr);
+      _bridge.freeValue(_ctxPointer, out);
       _bridge.freeSlot(out);
     }
   }
@@ -565,9 +621,10 @@ class QuickjsEngine implements JsEngine {
           malloc
             ..free(outPtr)
             ..free(lenPtr);
-          _bridge.freeValue(_ctxPointer, slot);
         }
       } finally {
+        // freeValue 放最外层 finally：_dartToJs 抛异常时也不会泄漏 slot 引用
+        _bridge.freeValue(_ctxPointer, slot);
         _bridge.freeSlot(slot);
       }
     });
@@ -637,8 +694,8 @@ class QuickjsEngine implements JsEngine {
   final _backgroundErrors = <String>[];
   bool _pumping = false;
   var _nextTimerId = 1;
-  final _timers = <int, Timer>{};
-  final _intervals = <int, Timer>{};
+  final _timers = <int, _TimerEntry>{};
+  final _intervals = <int, _TimerEntry>{};
 
   /// 前台调用串行化闸门（L2 修复，2026-10-26）。
   ///
@@ -691,16 +748,22 @@ class QuickjsEngine implements JsEngine {
     final value = _newSlot();
     try {
       try {
-        _dartToJs(await fn(args), value);
+        final result = await fn(args);
+        // dispose 后 ctx 已释放：绝不能再进入任何 bridge 调用（UAF 崩溃）
+        if (_disposed) return;
+        _dartToJs(result, value);
       } catch (e) {
+        if (_disposed) return;
         ok = 0;
-        final msgPtr = e.toString().toNativeUtf8();
+        final msg = e.toString();
+        final msgPtr = msg.toNativeUtf8();
         try {
-          _bridge.newString(_ctxPointer, msgPtr, _utf8Len(e.toString()), value);
+          _bridge.newString(_ctxPointer, msgPtr, _utf8Len(msg), value);
         } finally {
           malloc.free(msgPtr);
         }
       }
+      if (_disposed) return;
       if (_bridge.settlePending(_ctxPointer, pid, ok, value) != 0) {
         // 表已清（engine 已 dispose）：引用自释放，静默收场
         _bridge.freeValue(_ctxPointer, value);
@@ -712,7 +775,7 @@ class QuickjsEngine implements JsEngine {
       _backgroundErrors.add('bridge: $e');
     } finally {
       _bridge.freeSlot(value);
-      _pumpUntilIdle(); // settle 后泵微任务，推进 JS await 链
+      if (!_disposed) _pumpUntilIdle(); // settle 后泵微任务，推进 JS await 链
       _asyncInFlight.remove(pid);
       _signalActivity();
     }
@@ -721,7 +784,7 @@ class QuickjsEngine implements JsEngine {
   /// 后台泵：job 异常吞进 [drainBackgroundErrors]（无前台调用方可抛）。
   /// 重入保护：泵中触发的新 job 由外层循环继续消费（单 isolate 无并发）。
   void _pumpUntilIdle() {
-    if (_pumping) return;
+    if (_disposed || _pumping) return;
     _pumping = true;
     try {
       _runGuarded(() {
@@ -779,7 +842,7 @@ class QuickjsEngine implements JsEngine {
         _pumpUntilIdle();
         return result;
       } finally {
-        _bridge.freeValue(_ctxPointer, out);
+        if (!_disposed) _bridge.freeValue(_ctxPointer, out);
         _bridge.freeSlot(out);
         malloc
           ..free(scriptPtr)
@@ -822,12 +885,13 @@ class QuickjsEngine implements JsEngine {
       _pumpUntilIdle();
       return result;
     } finally {
-      _bridge.freeValue(_ctxPointer, out);
+      if (!_disposed) _bridge.freeValue(_ctxPointer, out);
       _bridge.freeSlot(out);
     }
   }
 
   Future<Object?> _resolveResultAsync(Pointer<QjsValue> slot) async {
+    if (_disposed) throw StateError('QuickjsEngine 已 dispose');
     var state = _bridge.getPromiseState(_ctxPointer, slot);
     if (state < 0) return _jsToDart(slot, _Conv());
     while (state == 0) {
@@ -841,19 +905,22 @@ class QuickjsEngine implements JsEngine {
         } finally {
           _activityWaiters--;
         }
+        // dispose 会唤醒等待者：醒来后禁止再触碰已释放的 ctx
+        if (_disposed) throw StateError('QuickjsEngine 已 dispose');
         state = _bridge.getPromiseState(_ctxPointer, slot);
         continue;
       }
       break;
     }
     if (state == 0) return null;
+    if (_disposed) throw StateError('QuickjsEngine 已 dispose');
     final result = _newSlot();
     try {
       _bridge.getPromiseResult(_ctxPointer, slot, result);
       if (state == 2) throw _exceptionFromValue(result);
       return _jsToDart(result, _Conv());
     } finally {
-      _bridge.freeValue(_ctxPointer, result);
+      if (!_disposed) _bridge.freeValue(_ctxPointer, result);
       _bridge.freeSlot(result);
     }
   }
@@ -913,17 +980,21 @@ class QuickjsEngine implements JsEngine {
       if (fn is! JsFunctionRef) return 0;
       final id = _nextTimerId++;
       _asyncInFlight.add(-id); // 负数与桥 pid 区分：未触发 Timer 是未来活动
-      _timers[id] = Timer(Duration(milliseconds: ms), () {
-        _timers.remove(id);
-        unawaited(_fireTimer(fn, -id));
-      });
+      _timers[id] = _TimerEntry(
+        Timer(Duration(milliseconds: ms), () {
+          _timers.remove(id);
+          unawaited(_fireTimer(fn, -id));
+        }),
+        fn,
+      );
       return id;
     });
     registerFunction('__qjs_clearTimeout', (args) {
       final id = args.isNotEmpty ? args[0] as num? : null;
       final t = _timers.remove(id?.toInt() ?? 0);
       if (t != null) {
-        t.cancel();
+        t.timer.cancel();
+        t.fn.close();
         if (_asyncInFlight.remove(-(id!.toInt()))) _signalActivity();
       }
       return null;
@@ -934,17 +1005,20 @@ class QuickjsEngine implements JsEngine {
       if (fn is! JsFunctionRef) return 0;
       final id = _nextTimerId++;
       _asyncInFlight.add(-id);
-      _intervals[id] =
-          Timer.periodic(Duration(milliseconds: ms), (_) {
-        unawaited(_fireInterval(fn, id));
-      });
+      _intervals[id] = _TimerEntry(
+        Timer.periodic(Duration(milliseconds: ms), (_) {
+          unawaited(_fireInterval(fn, id));
+        }),
+        fn,
+      );
       return id;
     });
     registerFunction('__qjs_clearInterval', (args) {
       final id = args.isNotEmpty ? (args[0] as num?)?.toInt() : null;
       final t = id == null ? null : _intervals.remove(id);
       if (t != null) {
-        t.cancel();
+        t.timer.cancel();
+        t.fn.close();
         if (_asyncInFlight.remove(-id!)) _signalActivity();
       }
       return null;
@@ -964,6 +1038,7 @@ class QuickjsEngine implements JsEngine {
   /// promise」互锁（setTimeout/setInterval 回调 resolve 前台 await 链的经典
   /// 死锁）。挂起期间直接执行；否则保持原有串行语义。
   Future<Object?> _callTimerFn(JsFunctionRef fn) {
+    if (_disposed) return Future.value(null);
     if (_activityWaiters == 0) return callAsync(fn, const []);
     return _runGuardedAsync(() => _callSlotAsync(fn.slot, const []));
   }
@@ -983,6 +1058,9 @@ class QuickjsEngine implements JsEngine {
     } catch (e) {
       _backgroundErrors.add('timer: $e');
     } finally {
+      // 一次性 timer 结束即释放 JS 函数引用（旧实现只在 dispose 释放，
+      // 长跑引擎大量 setTimeout 会持续累积闭包引用）。
+      fn.close();
       _asyncInFlight.remove(key);
       _signalActivity();
     }
@@ -1084,11 +1162,11 @@ if (typeof globalThis.setImmediate === 'undefined') {
     if (_disposed) return;
     _disposed = true;
     for (final t in _timers.values) {
-      t.cancel();
+      t.timer.cancel();
     }
     _timers.clear();
     for (final t in _intervals.values) {
-      t.cancel();
+      t.timer.cancel();
     }
     _intervals.clear();
     for (final ref in List<JsFunctionRef>.of(_openFunctionRefs)) {
@@ -1096,10 +1174,18 @@ if (typeof globalThis.setImmediate === 'undefined') {
     }
     _openFunctionRefs.clear();
     _hostFunctions.clear();
+    // 唤醒所有在等异步活动的调用方：醒来后 _resolveResultAsync 检测到
+    // _disposed 抛 StateError，而不是永远挂起。
+    _asyncInFlight.clear();
+    _signalActivity();
     _bridge
       ..clearCallbacks(_ctxPointer) // per-ctx 回调表释放（必须先于 free ctx）
       ..freeContext(_ctxPointer)
       ..freeRuntime(_rt);
+    malloc
+      ..free(_dateScratch)
+      ..free(_bytesOutScratch)
+      ..free(_bytesLenScratch);
     // NativeCallable.close() 必须在引擎线程执行（isolateLocal 约束）——
     // dispose 由 worker isolate 内的 destroy 消息驱动，天然满足
     _hostCallCb?.close();
@@ -1126,6 +1212,17 @@ if (typeof globalThis.setImmediate === 'undefined') {
     try {
       _hostCallInner(id, argc, argv, ret);
     } catch (e) {
+      // 返回 JS_EXCEPTION 必须同时挂一个 pending 异常，否则引擎收到
+      // 无异常的 exception 哨兵（后续 JS_GetException 拿到
+      // JS_UNINITIALIZED，错误信息丢失甚至属性访问异常）。
+      try {
+        final msgPtr = e.toString().toNativeUtf8();
+        try {
+          _bridge.throwNativeError(_ctxPointer, msgPtr);
+        } finally {
+          malloc.free(msgPtr);
+        }
+      } catch (_) {}
       ret.ref
         ..u.u64 = 0
         ..tag = QjsTag.exception;
@@ -1191,8 +1288,12 @@ if (typeof globalThis.setImmediate === 'undefined') {
     if (bytes != null) {
       // C 堆分配（qjs_alloc_buffer）：C 侧 loader trampoline 会 free——
       // Dart malloc 与 MinGW DLL 堆不同源，跨堆 free 在 Windows 上崩
-      final buf = _bridge.allocBuffer(bytes.length).cast<Uint8>();
-      buf.asTypedList(bytes.length).setAll(0, bytes);
+      final raw = _bridge.allocBuffer(bytes.length > 0 ? bytes.length : 1);
+      if (raw == nullptr) return 0;
+      final buf = raw.cast<Uint8>();
+      if (bytes.isNotEmpty) {
+        buf.asTypedList(bytes.length).setAll(0, bytes);
+      }
       outBuf.value = buf;
       outLen.value = bytes.length;
       return 1; // bytecode
@@ -1200,8 +1301,12 @@ if (typeof globalThis.setImmediate === 'undefined') {
     final source = loader.getModuleSource(name);
     if (source == null) return 0;
     final srcBytes = utf8.encode(source);
-    final buf = _bridge.allocBuffer(srcBytes.length).cast<Uint8>();
-    buf.asTypedList(srcBytes.length).setAll(0, srcBytes);
+    final raw = _bridge.allocBuffer(srcBytes.isEmpty ? 1 : srcBytes.length);
+    if (raw == nullptr) return 0;
+    final buf = raw.cast<Uint8>();
+    if (srcBytes.isNotEmpty) {
+      buf.asTypedList(srcBytes.length).setAll(0, srcBytes);
+    }
     outBuf.value = buf;
     outLen.value = srcBytes.length;
     return 2; // 源码文本（len 字节、无 NUL；终结符由 C 侧 trampoline 统一补齐）
@@ -1233,8 +1338,12 @@ if (typeof globalThis.setImmediate === 'undefined') {
     );
     final bytes = utf8.encode(normalized);
     // C 堆分配（qjs_alloc_buffer）：C 侧 trampoline 会 free（跨堆 free 会崩）
-    final ptr = _bridge.allocBuffer(bytes.length + 1).cast<Uint8>();
-    ptr.asTypedList(bytes.length).setAll(0, bytes);
+    final raw = _bridge.allocBuffer(bytes.length + 1);
+    if (raw == nullptr) return 0;
+    final ptr = raw.cast<Uint8>();
+    if (bytes.isNotEmpty) {
+      ptr.asTypedList(bytes.length).setAll(0, bytes);
+    }
     ptr[bytes.length] = 0;
     out.value = ptr.cast();
     return 1;
@@ -1242,7 +1351,23 @@ if (typeof globalThis.setImmediate === 'undefined') {
 
   // ---------- 值编组 ----------
 
-  Pointer<QjsValue> _newSlot() => malloc<QjsValue>();
+  /// 分配一个 JSValue 槽位并清零（tag=JS_TAG_INT 的 0 是合法值）。
+  /// 旧实现用 malloc 留下未初始化内存：任一 bridge 写失败/提前返回时，
+  /// 后续 freeValue 会对垃圾 tag/指针解引用导致随机崩溃。
+  Pointer<QjsValue> _newSlot() => calloc<QjsValue>(1);
+
+  /// 取走并丢弃 pending 异常（仅清理，不构造 Dart 异常）。
+  /// 属性 getter/toString 失败等探测路径必须调用，否则残留异常会串到
+  /// 下一次 bridge 调用，造成「错误错位」。
+  void _clearException() {
+    final slot = _newSlot();
+    try {
+      _bridge.getException(_ctxPointer, slot);
+      _bridge.freeValue(_ctxPointer, slot);
+    } finally {
+      _bridge.freeSlot(slot);
+    }
+  }
 
   Object? _jsToDart(Pointer<QjsValue> slot, _Conv cx) {
     switch (_bridge.getTag(slot)) {
@@ -1262,9 +1387,10 @@ if (typeof globalThis.setImmediate === 'undefined') {
         return _readCString(slot);
       case QjsTag.symbol:
       case QjsTag.bigInt:
+      case QjsTag.shortBigInt:
         // core 契约：Symbol 转 String；BigInt 保任意精度（十进制文本），
         // 不得静默丢弃或降 double。JS_ToCStringLen 对 symbol 产出
-        // description、bigInt 产出十进制文本。
+        // description、bigInt（含 short big int tag=7）产出十进制文本。
         final s = _readCString(slot);
         return s ?? slot.ref.u.u64.toString();
       case QjsTag.null_:
@@ -1282,7 +1408,10 @@ if (typeof globalThis.setImmediate === 'undefined') {
     final lenPtr = malloc<Int32>();
     try {
       final rc = _bridge.toCString(_ctxPointer, slot, outPtr, lenPtr);
-      if (rc != 0) return null;
+      if (rc != 0) {
+        _clearException();
+        return null;
+      }
       final s = outPtr.value.toDartString();
       _bridge.freeBuffer(outPtr.value.cast());
       return s;
@@ -1307,46 +1436,44 @@ if (typeof globalThis.setImmediate === 'undefined') {
       final bytes = _tryReadBytes(slot);
       if (bytes != null) return bytes;
 
-      // Date？借道 getTime()（不碰引擎内部表示）。
+      // Date？turbo JS_IsDate + QJS_GetDateValue 直读内部 [[DateValue]] 槽
+      // （不碰用户可覆写的 getTime，也不做属性查找）。
       // Invalid Date（NaN）不算命中，继续走对象路径。
-      final ms = malloc<Double>();
-      try {
-        if (_bridge.getDateMs(_ctxPointer, slot, ms) == 0 &&
-            !ms.value.isNaN) {
-          return DateTime.fromMillisecondsSinceEpoch(ms.value.round());
-        }
-      } finally {
-        malloc.free(ms);
+      if (_bridge.getDateMs(_ctxPointer, slot, _dateScratch) == 0 &&
+          !_dateScratch.value.isNaN) {
+        return DateTime.fromMillisecondsSinceEpoch(_dateScratch.value.round());
       }
 
       // 数组？用引擎内置 JS_IsArray 精确判定（替代 length 属性猜测：
       // 旧方案对 {length: 3} 这类普通对象会误判成数组）。
+      // 长度直连 turbo JS_GetLength（qjs_array_length），不再走 getProp("length")。
       if (_bridge.isArray(_ctxPointer, slot) != 0) {
-        final lenSlot = _newSlot();
+        final lenPtr = malloc<Uint32>();
+        var n = 0;
         try {
-          final namePtr = 'length'.toNativeUtf8();
-          try {
-            _bridge.getProp(_ctxPointer, slot, namePtr, lenSlot);
-          } finally {
-            malloc.free(namePtr);
+          if (_bridge.arrayLength(_ctxPointer, slot, lenPtr) == 0) {
+            n = lenPtr.value;
           }
-          final n = lenSlot.ref.u.u64;
-          final list = <Object?>[];
-          for (var i = 0; i < n; i++) {
-            final item = _newSlot();
-            try {
-              _bridge.getPropU32(_ctxPointer, slot, i, item);
-              list.add(_jsToDart(item, cx));
-            } finally {
-              _bridge.freeValue(_ctxPointer, item);
-              _bridge.freeSlot(item);
-            }
-          }
-          return list;
         } finally {
-          _bridge.freeValue(_ctxPointer, lenSlot);
-          _bridge.freeSlot(lenSlot);
+          malloc.free(lenPtr);
         }
+        final list = <Object?>[];
+        for (var i = 0; i < n; i++) {
+          final item = _newSlot();
+          try {
+            final rc = _bridge.getPropU32(_ctxPointer, slot, i, item);
+            if (rc != 0) {
+              _clearException();
+              list.add(null);
+            } else {
+              list.add(_jsToDart(item, cx));
+            }
+          } finally {
+            _bridge.freeValue(_ctxPointer, item);
+            _bridge.freeSlot(item);
+          }
+        }
+        return list;
       }
 
       // 函数？
@@ -1370,12 +1497,18 @@ if (typeof globalThis.setImmediate === 'undefined') {
         final value = _newSlot();
         try {
           final namePtr = name.toNativeUtf8();
+          int rc;
           try {
-            _bridge.getProp(_ctxPointer, slot, namePtr, value);
+            rc = _bridge.getProp(_ctxPointer, slot, namePtr, value);
           } finally {
             malloc.free(namePtr);
           }
-          map[name] = _jsToDart(value, cx);
+          if (rc != 0) {
+            _clearException();
+            map[name] = null;
+          } else {
+            map[name] = _jsToDart(value, cx);
+          }
         } finally {
           _bridge.freeValue(_ctxPointer, value);
           _bridge.freeSlot(value);
@@ -1392,21 +1525,16 @@ if (typeof globalThis.setImmediate === 'undefined') {
   /// 非二进制值返回 null。成功时字节是 C 侧 malloc 的副本，
   /// 拷贝进 Dart 后 C 缓冲立即释放。
   Uint8List? _tryReadBytes(Pointer<QjsValue> slot) {
-    final outPtr = malloc<Pointer<Uint8>>();
-    final lenPtr = malloc<Int32>();
-    try {
-      final rc = _bridge.getBytes(_ctxPointer, slot, outPtr, lenPtr);
-      if (rc != 0) return null;
-      final len = lenPtr.value;
-      final bytes = Uint8List(len);
-      bytes.setAll(0, outPtr.value.asTypedList(len));
-      _bridge.freeBuffer(outPtr.value.cast());
-      return bytes;
-    } finally {
-      malloc
-        ..free(outPtr)
-        ..free(lenPtr);
+    final rc = _bridge.getBytes(
+        _ctxPointer, slot, _bytesOutScratch, _bytesLenScratch);
+    if (rc != 0) return null;
+    final len = _bytesLenScratch.value;
+    final bytes = Uint8List(len);
+    if (len > 0) {
+      bytes.setAll(0, _bytesOutScratch.value.asTypedList(len));
     }
+    _bridge.freeBuffer(_bytesOutScratch.value.cast());
+    return bytes;
   }
 
   /// 枚举对象自身可枚举 string 属性名，失败（含异常挂起）返回 null。
@@ -1415,14 +1543,20 @@ if (typeof globalThis.setImmediate === 'undefined') {
     final countPtr = malloc<Uint32>();
     try {
       final rc = _bridge.ownPropertyNames(_ctxPointer, slot, namesPtr, countPtr);
-      if (rc != 0) return null;
+      if (rc != 0) {
+        _clearException();
+        return null;
+      }
       final count = countPtr.value;
       final list = <String>[];
       for (var i = 0; i < count; i++) {
         final p = namesPtr.value[i];
         if (p != nullptr) list.add(p.toDartString());
       }
-      _bridge.freeBuffer(namesPtr.value.cast());
+      // 必须走 qjs_free_string_array：它逐个释放 strdup 出来的属性名再释放
+      // 指针数组；旧实现只调 freeBuffer 释放数组本身，每次对象转换都泄漏
+      // 全部属性名字符串。
+      _bridge.freeStringArray(namesPtr.value, count);
       return list;
     } finally {
       malloc
@@ -1554,10 +1688,15 @@ if (typeof globalThis.setImmediate === 'undefined') {
     final slot = _newSlot();
     try {
       final namePtr = prop.toNativeUtf8();
+      int rc;
       try {
-        _bridge.getProp(_ctxPointer, obj, namePtr, slot);
+        rc = _bridge.getProp(_ctxPointer, obj, namePtr, slot);
       } finally {
         malloc.free(namePtr);
+      }
+      if (rc != 0) {
+        _clearException();
+        return null;
       }
       if (_bridge.getTag(slot) == QjsTag.undefined) return null;
       return _readCString(slot);
@@ -1600,8 +1739,10 @@ if (typeof globalThis.setImmediate === 'undefined') {
 
   /// 按 Error.name 归类（最小分类表）。本内核栈溢出/中断/OOM
   /// 都走 InternalError（JS 侧无 InternalError 构造器，用户抛不出，
-  /// 不需要防伪造消息匹配）；TypeError/ReferenceError 等用户可
-  /// throw 伪造，但对诊断只影响分类字符串，不影响行为。
+  /// 不需要防伪造消息匹配）；turbo（quickjs-ng 0.18）栈溢出抛
+  /// RangeError("Maximum call stack size exceeded")，一并归类为
+  /// stackOverflow。TypeError/ReferenceError 等用户可 throw 伪造，
+  /// 但对诊断只影响分类字符串，不影响行为。
   static JsErrorKind _classifyError(
       String? name, String? message, bool inDeadline) {
     switch (name) {
@@ -1612,6 +1753,10 @@ if (typeof globalThis.setImmediate === 'undefined') {
       case 'ReferenceError':
         return JsErrorKind.reference;
       case 'RangeError':
+        if (message != null &&
+            message.contains('Maximum call stack size exceeded')) {
+          return JsErrorKind.stackOverflow;
+        }
         return JsErrorKind.range;
       case 'InternalError':
         if (message != null) {
@@ -1695,7 +1840,8 @@ enum JsErrorKind {
   /// 手动中断（非超时场景的 interrupted）。
   interrupted,
 
-  /// 引擎栈溢出（InternalError: stack overflow）。
+  /// 引擎栈溢出（Bellard: InternalError stack overflow；
+  /// turbo/quickjs-ng: RangeError Maximum call stack size exceeded）。
   stackOverflow,
 
   /// 内存水位触顶（InternalError: out of memory）。
@@ -1734,6 +1880,14 @@ class _Conv {
 class _PendingPromiseHandle {
   _PendingPromiseHandle(this.slot);
   final Pointer<QjsValue> slot;
+}
+
+/// setTimeout/setInterval 条目：Timer 与其 JS 回调引用成对管理，
+/// 触发/清除时同步关闭函数引用。
+class _TimerEntry {
+  _TimerEntry(this.timer, this.fn);
+  final Timer timer;
+  final JsFunctionRef fn;
 }
 
 /// loadModuleToGlobals 的内置模块表（名字 → 源码）。bundle 已被 esbuild

@@ -407,11 +407,12 @@ static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
     }
 }
 
-/* Iterative DFS to avoid stack overflow on deep documents */
-static void qjs_walk_tree(qjs_idx_t *idx, lxb_dom_node_t *root)
+/* Iterative DFS to avoid stack overflow on deep documents.
+ * 返回 false 表示 OOM 导致索引不完整：调用方将 dirty 置位以禁用快路径。 */
+static bool qjs_walk_tree(qjs_idx_t *idx, lxb_dom_node_t *root)
 {
     lxb_dom_node_t **stack = (lxb_dom_node_t **)malloc(256 * sizeof(lxb_dom_node_t *));
-    if (!stack) return;
+    if (!stack) return false;
     size_t sp = 0, cap = 256;
 
     stack[sp++] = root;
@@ -425,7 +426,7 @@ static void qjs_walk_tree(qjs_idx_t *idx, lxb_dom_node_t *root)
                 cap *= 2;
                 lxb_dom_node_t **ns = (lxb_dom_node_t **)realloc(stack,
                     cap * sizeof(lxb_dom_node_t *));
-                if (!ns) { free(stack); return; }
+                if (!ns) { free(stack); return false; }
                 stack = ns;
             }
             stack[sp++] = child;
@@ -433,6 +434,7 @@ static void qjs_walk_tree(qjs_idx_t *idx, lxb_dom_node_t *root)
         }
     }
     free(stack);
+    return true;
 }
 
 qjs_idx_t *qjs_index_build(lxb_html_document_t *doc)
@@ -452,7 +454,10 @@ qjs_idx_t *qjs_index_build(lxb_html_document_t *doc)
     }
 
     lxb_dom_node_t *root = lxb_dom_interface_node(&doc->dom_document);
-    qjs_walk_tree(idx, root);
+    if (!qjs_walk_tree(idx, root)) {
+        /* 索引构建中途 OOM：标记 dirty，查询自动回退 lexbor 全树匹配 */
+        idx->dirty = true;
+    }
 
     return idx;
 }
@@ -909,6 +914,13 @@ static bool qjs_index_try_key_index(const qjs_idx_t *idx,
 
         /* Check subtree */
         if (root && !qjs_node_in_subtree(node, root)) continue;
+
+        /* 候选来自右端 compound 的单个索引键（id/class/tag 之一），
+         * 必须补验右端 compound 的其余约束（如 "div.foo span.bar" 的
+         * span/.bar）；旧实现直接 verify_chain 从 n-2 开始，漏验右端
+         * 其余条件导致选择器误匹配。 */
+        if (!qjs_match_compound(node, &compounds[n_compounds - 1], idx))
+            continue;
 
         /* Verify the full compound chain */
         if (!qjs_verify_chain(node, compounds, n_compounds, combs, idx))

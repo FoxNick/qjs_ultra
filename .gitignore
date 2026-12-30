@@ -9,6 +9,9 @@ out/
 *.dll
 *.exe
 
+# 预编译 wrapper 产物（随源码一起分发）
+!wrapper-android/dist/**/*.so
+
 # CMake
 CMakeCache.txt
 CMakeFiles/

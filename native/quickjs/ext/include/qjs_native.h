@@ -20,7 +20,11 @@
 
 /* QuickJS 引擎核心头文件 */
 #include "../quickjs/quickjs.h"
+#include "qjs_turbo_compat.h"
+#ifndef __cplusplus
+/* turbo 的 cutils.h 含少量 C 风格 void* 隐式转换，仅 C 扩展模块需要 */
 #include "../quickjs/cutils.h"
+#endif
 #include "m3_env.h"
 #include <sys/types.h>
 #include <stdint.h>
@@ -417,10 +421,11 @@ typedef pthread_mutex_t     qjs_mutex_t;
 #define qjs_assert(condition)
 
 /*
- * 核心类 ID 偏移量，从 64 开始避免与 QuickJS 内置类冲突。
+ * 核心类 ID 偏移量：避开引擎内置类（turbo/quickjs-ng 0.18 的
+ * JS_CLASS_INIT_COUNT = 67，且 JS_NewClassID 动态分配从该值起算）。
  * 每个模块注册时分配一个唯一 ID。
  */
-#define QJS_CORE_CLASS_ID_OFFSET    64
+#define QJS_CORE_CLASS_ID_OFFSET    128
 #define QJS_CORE_CLASS_ID_BUFFER            (QJS_CORE_CLASS_ID_OFFSET)
 #define QJS_CORE_CLASS_ID_UINT8_ARRAY_CTOR  (QJS_CORE_CLASS_ID_OFFSET + 1)
 /* TextEncoder/TextDecoder 由 qjs_textcodec（Lexbor）提供 */
@@ -459,9 +464,9 @@ typedef pthread_mutex_t     qjs_mutex_t;
  * ======================================================================== */
 
 /*
- * wasm3 环境由引擎层直接持有（存于 rt->ext_data：JS_NewContext 时创建、
- * JS_FreeRuntime 时销毁），引擎与 JNI 彻底解耦，不再设 QJSRuntime 结构体。
- * ext_data 访问器实现在 quickjs.c（JSRuntime 结构不透明）。
+ * wasm3 环境由引擎层按 runtime 持有（qjs_ext_install_all 时创建、
+ * runtime finalizer 在 JS_FreeRuntime 末尾销毁），引擎与 JNI 彻底解耦，
+ * 不再设 QJSRuntime 结构体。访问器实现在 quickjs_ext.cpp（按 runtime 映射）。
  */
 #ifdef __cplusplus
 extern "C" {
@@ -500,6 +505,12 @@ extern qjs_module_t  *qjs_modules[];
 
 #ifdef __cplusplus
 } /* extern "C" { */
+#endif
+
+/* C++ 业务层（JNI wrapper）直接调用下列 C 符号：统一 C 链接，避免
+ * 名字修饰导致运行期 undefined symbol。 */
+#ifdef __cplusplus
+extern "C" {
 #endif
 
 /* Uint8Array / ArrayBuffer 创建辅助 */
@@ -572,11 +583,11 @@ static inline JS_BOOL JS_IsNullOrUndefined(JSValueConst v)
            || JS_VALUE_GET_TAG(v) == JS_TAG_UNDEFINED;
 }
 
-/* 新版 QuickJS 使用 JS_SameValue（2 参数） */
-#define qjs_is_same_value(cx, a, b) JS_SameValue(cx, a, b)
+/* turbo 使用 JS_IsSameValue（保留 cx 形参以兼容旧调用点） */
+#define qjs_is_same_value(cx, a, b) JS_IsSameValue(cx, a, b)
 
-/* 新版 QuickJS 使用 JS_IsArray（2 参数） */
-#define qjs_is_array(cx, a) JS_IsArray(cx, a)
+/* turbo 使用 JS_IsArray（单参数；保留 cx 形参以兼容旧调用点） */
+#define qjs_is_array(cx, a) ((void) (cx), JS_IsArray(a))
 
 /*
  * qjs_def_func - 在对象上定义一个函数属性
@@ -619,6 +630,10 @@ int qjs_textcodec_init(JSContext *ctx);
 int qjs_json5_init(JSContext *ctx, JSValueConst global_obj);
 #ifdef __cplusplus
 } /* extern "C" */
+#endif
+
+#ifdef __cplusplus
+} /* extern "C" (C++ 业务层共享的 qjs_* 辅助函数) */
 #endif
 
 #endif /* _QJS_NATIVE_H_INCLUDED_ */

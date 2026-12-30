@@ -145,6 +145,7 @@ static JSValue qjs_url_ctor(JSContext *ctx, JSValueConst new_target, int argc, J
 
     u->url = lxb_url_parse(u->parser, u->base_url, (const lxb_char_t *)url_str, strlen(url_str));
     if (!u->url) {
+        if (u->base_url) lxb_url_destroy(u->base_url);
         lxb_url_parser_memory_destroy(u->parser);
         lxb_url_parser_destroy(u->parser, true);
         js_free(ctx, u);
@@ -321,6 +322,20 @@ static JSValue qjs_url_reparse(JSContext *ctx, qjs_url_obj_t *u,
     return JS_UNDEFINED;
 }
 
+/* 应用新 href 并释放 new_href；失败返回 -1（pending 异常为 TypeError/OOM）。
+ * 旧 setter 忽略 qjs_url_reparse 的返回值，非法 URL 时返回 undefined 却把
+ * 异常留在 ctx 里串场。 */
+static int qjs_url_apply(JSContext *ctx, qjs_url_obj_t *u, char *new_href) {
+    if (!new_href) {
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    lxb_url_parser_clean(u->parser);
+    JSValue r = qjs_url_reparse(ctx, u, new_href);
+    free(new_href);
+    return JS_IsException(r) ? -1 : 0;
+}
+
 /* href setter */
 static JSValue qjs_url_set_href(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
     qjs_url_obj_t *u = qjs_url_get(this_val);
@@ -353,6 +368,10 @@ static JSValue qjs_url_set_protocol(JSContext *ctx, JSValueConst this_val, JSVal
     const char *proto;
     if (plen > 0 && proto_cstr[plen-1] != ':') {
         pbuf = (char *)malloc(plen + 2);
+        if (!pbuf) {
+            JS_FreeCString(ctx, proto_cstr);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(pbuf, proto_cstr, plen); pbuf[plen] = ':'; pbuf[plen+1] = '\0';
         proto = pbuf;
     } else {
@@ -365,10 +384,19 @@ static JSValue qjs_url_set_protocol(JSContext *ctx, JSValueConst this_val, JSVal
     if (sep) {
         size_t total = strlen(proto) + strlen(sep + 1) + 2;
         char *new_href = (char *)malloc(total + 1);
+        if (!new_href) {
+            free(href);
+            free(pbuf);
+            JS_FreeCString(ctx, proto_cstr);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         snprintf(new_href, total + 1, "%s//%s", proto, sep + 3);
-        lxb_url_parser_clean(u->parser);
-        qjs_url_reparse(ctx, u, new_href);
-        free(new_href);
+        if (qjs_url_apply(ctx, u, new_href) < 0) {
+            free(href);
+            free(pbuf);
+            JS_FreeCString(ctx, proto_cstr);
+            return JS_EXCEPTION;
+        }
     }
     free(href);
     free(pbuf);
@@ -396,13 +424,20 @@ static JSValue qjs_url_set_username(JSContext *ctx, JSValueConst this_val, JSVal
         size_t path_len = strlen(path_start);
         size_t ulen = strlen(str);
         char *new_href = (char *)malloc(scheme_len + ulen + 1 + path_len + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, scheme_len);
         memcpy(new_href + scheme_len, str, ulen);
         new_href[scheme_len + ulen] = '@';
         memcpy(new_href + scheme_len + ulen + 1, path_start, path_len + 1);
-        lxb_url_parser_clean(u->parser);
-        qjs_url_reparse(ctx, u, new_href);
-        free(new_href);
+        if (qjs_url_apply(ctx, u, new_href) < 0) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
     }
     free(href);
     JS_FreeCString(ctx, str);
@@ -434,6 +469,12 @@ static JSValue qjs_url_set_password(JSContext *ctx, JSValueConst this_val, JSVal
         size_t plen = strlen(str);
         size_t path_len = strlen(path_start);
         char *new_href = (char *)malloc(scheme_len + (username ? ulen : 0) + 1 + plen + 1 + path_len + 1);
+        if (!new_href) {
+            free(username);
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         char *p = new_href;
         memcpy(p, href, scheme_len); p += scheme_len;
         if (username) { memcpy(p, username, ulen); p += ulen; }
@@ -441,10 +482,12 @@ static JSValue qjs_url_set_password(JSContext *ctx, JSValueConst this_val, JSVal
         memcpy(p, str, plen); p += plen;
         *p++ = '@';
         memcpy(p, path_start, path_len + 1);
-        lxb_url_parser_clean(u->parser);
-        qjs_url_reparse(ctx, u, new_href);
-        free(new_href);
         free(username);
+        if (qjs_url_apply(ctx, u, new_href) < 0) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
     }
     free(href);
     JS_FreeCString(ctx, str);
@@ -471,12 +514,19 @@ static JSValue qjs_url_set_hostname(JSContext *ctx, JSValueConst this_val, JSVal
         size_t suffix = strlen(end);
         size_t hlen = strlen(str);
         char *new_href = (char *)malloc(prefix + hlen + suffix + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         memcpy(new_href + prefix, str, hlen);
         memcpy(new_href + prefix + hlen, end, suffix + 1);
-        lxb_url_parser_clean(u->parser);
-        qjs_url_reparse(ctx, u, new_href);
-        free(new_href);
+        if (qjs_url_apply(ctx, u, new_href) < 0) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
     }
     free(href);
     JS_FreeCString(ctx, str);
@@ -509,23 +559,37 @@ static JSValue qjs_url_set_port(JSContext *ctx, JSValueConst this_val, JSValueCo
             /* Need colon before port if not already there */
             bool need_colon = !colon;
             char *new_href = (char *)malloc(prefix + (need_colon ? 1 : 0) + plen + suffix + 1);
+            if (!new_href) {
+                free(href);
+                JS_FreeCString(ctx, str);
+                return JS_ThrowOutOfMemory(ctx);
+            }
             memcpy(new_href, href, prefix);
             char *p = new_href + prefix;
             if (need_colon) *p++ = ':';
             memcpy(p, str, plen); p += plen;
             memcpy(p, end, suffix + 1);
-            lxb_url_parser_clean(u->parser);
-            qjs_url_reparse(ctx, u, new_href);
-            free(new_href);
+            if (qjs_url_apply(ctx, u, new_href) < 0) {
+                free(href);
+                JS_FreeCString(ctx, str);
+                return JS_EXCEPTION;
+            }
         } else {
             /* Empty port: remove port */
             if (colon) {
                 char *new_href = (char *)malloc((colon - href) + suffix + 1);
+                if (!new_href) {
+                    free(href);
+                    JS_FreeCString(ctx, str);
+                    return JS_ThrowOutOfMemory(ctx);
+                }
                 memcpy(new_href, href, colon - href);
                 memcpy(new_href + (colon - href), end, suffix + 1);
-                lxb_url_parser_clean(u->parser);
-                qjs_url_reparse(ctx, u, new_href);
-                free(new_href);
+                if (qjs_url_apply(ctx, u, new_href) < 0) {
+                    free(href);
+                    JS_FreeCString(ctx, str);
+                    return JS_EXCEPTION;
+                }
             }
         }
     }
@@ -555,12 +619,19 @@ static JSValue qjs_url_set_pathname(JSContext *ctx, JSValueConst this_val, JSVal
         size_t suffix = strlen(end);
         size_t plen = strlen(str);
         char *new_href = (char *)malloc(prefix + plen + suffix + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         memcpy(new_href + prefix, str, plen);
         memcpy(new_href + prefix + plen, end, suffix + 1);
-        lxb_url_parser_clean(u->parser);
-        qjs_url_reparse(ctx, u, new_href);
-        free(new_href);
+        if (qjs_url_apply(ctx, u, new_href) < 0) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_EXCEPTION;
+        }
     }
     free(href);
     JS_FreeCString(ctx, str);
@@ -586,6 +657,11 @@ static JSValue qjs_url_set_search(JSContext *ctx, JSValueConst this_val, JSValue
         /* Ensure leading ? */
         bool need_q = (str[0] != '?');
         new_href = (char *)malloc(prefix + (need_q ? 1 : 0) + slen + suffix + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         char *p = new_href + prefix;
         if (need_q) *p++ = '?';
@@ -594,13 +670,20 @@ static JSValue qjs_url_set_search(JSContext *ctx, JSValueConst this_val, JSValue
         else *p = '\0';
     } else {
         new_href = (char *)malloc(prefix + suffix + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         if (hash) memcpy(new_href + prefix, hash, suffix + 1);
         else new_href[prefix] = '\0';
     }
-    lxb_url_parser_clean(u->parser);
-    qjs_url_reparse(ctx, u, new_href);
-    free(new_href);
+    if (qjs_url_apply(ctx, u, new_href) < 0) {
+        free(href);
+        JS_FreeCString(ctx, str);
+        return JS_EXCEPTION;
+    }
     free(href);
     JS_FreeCString(ctx, str);
     return JS_UNDEFINED;
@@ -621,18 +704,30 @@ static JSValue qjs_url_set_hash(JSContext *ctx, JSValueConst this_val, JSValueCo
     if (slen > 0) {
         bool need_h = (str[0] != '#');
         new_href = (char *)malloc(prefix + (need_h ? 1 : 0) + slen + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         char *p = new_href + prefix;
         if (need_h) *p++ = '#';
         memcpy(p, str, slen + 1);
     } else {
         new_href = (char *)malloc(prefix + 1);
+        if (!new_href) {
+            free(href);
+            JS_FreeCString(ctx, str);
+            return JS_ThrowOutOfMemory(ctx);
+        }
         memcpy(new_href, href, prefix);
         new_href[prefix] = '\0';
     }
-    lxb_url_parser_clean(u->parser);
-    qjs_url_reparse(ctx, u, new_href);
-    free(new_href);
+    if (qjs_url_apply(ctx, u, new_href) < 0) {
+        free(href);
+        JS_FreeCString(ctx, str);
+        return JS_EXCEPTION;
+    }
     free(href);
     JS_FreeCString(ctx, str);
     return JS_UNDEFINED;
@@ -729,33 +824,52 @@ static int qjs_urlsp_init_from_object(JSContext *ctx, lxb_url_search_params_t *s
     uint32_t prop_count = 0;
     int ret = -1;
 
-    if (JS_IsArray(ctx, obj)) {
+    if (JS_IsArray(obj)) {
         uint32_t arr_len = 0;
-        JSValue len_val = JS_GetPropertyStr(ctx, obj, "length");
-        if (JS_IsException(len_val) || JS_ToUint32(ctx, &arr_len, len_val)) {
-            JS_FreeValue(ctx, len_val);
+        if (qjs_get_length_u32(ctx, obj, &arr_len) != 0) {
             goto done;
         }
-        JS_FreeValue(ctx, len_val);
 
         for (uint32_t i = 0; i < arr_len; i++) {
             JSValue pair = JS_GetPropertyUint32(ctx, obj, i);
-            if (JS_IsException(pair) || JS_IsNull(pair) || JS_IsUndefined(pair)) {
+            if (JS_IsException(pair)) {
+                JS_FreeValue(ctx, pair);
+                goto done;
+            }
+            if (JS_IsNull(pair) || JS_IsUndefined(pair)) {
                 JS_FreeValue(ctx, pair);
                 continue;
             }
-            if (JS_IsArray(ctx, pair)) {
+            if (JS_IsArray(pair)) {
                 JSValue key_val = JS_GetPropertyUint32(ctx, pair, 0);
                 JSValue val_val = JS_GetPropertyUint32(ctx, pair, 1);
+                if (JS_IsException(key_val) || JS_IsException(val_val)) {
+                    JS_FreeValue(ctx, key_val);
+                    JS_FreeValue(ctx, val_val);
+                    JS_FreeValue(ctx, pair);
+                    goto done;
+                }
                 const char *key = JS_ToCString(ctx, key_val);
-                const char *val = JS_IsUndefined(val_val) ? "" : JS_ToCString(ctx, val_val);
+                const char *val = NULL;
+                bool val_owned = false;
+                if (JS_IsUndefined(val_val) || JS_IsNull(val_val)) {
+                    val = "";
+                } else {
+                    val = JS_ToCString(ctx, val_val);
+                    val_owned = true;
+                }
                 if (key && val) {
                     lxb_url_search_params_append(sp, (const lxb_char_t *)key, strlen(key), (const lxb_char_t *)val, strlen(val));
                 }
                 if (key) JS_FreeCString(ctx, key);
-                if (val && val[0] != '\0') JS_FreeCString(ctx, val); 
+                if (val_owned && val) JS_FreeCString(ctx, val);
                 JS_FreeValue(ctx, key_val);
                 JS_FreeValue(ctx, val_val);
+                JS_FreeValue(ctx, pair);
+                if (!key || !val) {
+                    goto done;
+                }
+                continue;
             }
             JS_FreeValue(ctx, pair);
         }
@@ -767,28 +881,43 @@ static int qjs_urlsp_init_from_object(JSContext *ctx, lxb_url_search_params_t *s
         for (uint32_t i = 0; i < prop_count; i++) {
             JSValue key_val = JS_AtomToString(ctx, props[i].atom);
             JSValue val_val = JS_GetProperty(ctx, obj, props[i].atom);
+            if (JS_IsException(key_val) || JS_IsException(val_val)) {
+                JS_FreeValue(ctx, key_val);
+                JS_FreeValue(ctx, val_val);
+                JS_FreePropertyEnum(ctx, props, prop_count);
+                props = NULL;
+                goto done;
+            }
             const char *key = JS_ToCString(ctx, key_val);
             const char *val = NULL;
+            bool val_owned = false;
             if (JS_IsUndefined(val_val) || JS_IsNull(val_val)) {
                 val = "";
             } else {
                 val = JS_ToCString(ctx, val_val);
+                val_owned = true;
             }
             if (key && val) {
                 lxb_url_search_params_append(sp, (const lxb_char_t *)key, strlen(key), (const lxb_char_t *)val, strlen(val));
             }
             if (key) JS_FreeCString(ctx, key);
-            if (val && val[0] != '\0') JS_FreeCString(ctx, val); 
+            if (val_owned && val) JS_FreeCString(ctx, val);
             JS_FreeValue(ctx, key_val);
             JS_FreeValue(ctx, val_val);
-            JS_FreeAtom(ctx, props[i].atom);
+            if (!key || !val) {
+                JS_FreePropertyEnum(ctx, props, prop_count);
+                props = NULL;
+                goto done;
+            }
         }
+        JS_FreePropertyEnum(ctx, props, prop_count);
+        props = NULL;
         ret = 0;
     }
 
 done:
     if (props) {
-        js_free(ctx, props);
+        JS_FreePropertyEnum(ctx, props, prop_count);
     }
     return ret;
 }
@@ -817,19 +946,23 @@ static JSValue qjs_urlsp_ctor(JSContext *ctx, JSValueConst new_target, int argc,
     if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
         if (JS_IsString(argv[0])) {
             const char *init_str = JS_ToCString(ctx, argv[0]);
-            if (init_str) {
-                if (init_str[0] == '?') init_str++;
-                /* 用 init 创建新 sp 并解析 query，替换空 sp */
+            if (!init_str) {
                 lxb_url_search_params_destroy(s->sp);
-                s->sp = lxb_url_search_params_init(s->mraw, (const lxb_char_t *)init_str, strlen(init_str));
-                if (!s->sp) {
-                    JS_FreeCString(ctx, init_str);
-                    lexbor_mraw_destroy(s->mraw, true);
-                    js_free(ctx, s);
-                    return JS_ThrowInternalError(ctx, "URLSearchParams: parse failed");
-                }
-                JS_FreeCString(ctx, init_str);
+                lexbor_mraw_destroy(s->mraw, true);
+                js_free(ctx, s);
+                return JS_EXCEPTION;
             }
+            const char *q = (init_str[0] == '?') ? init_str + 1 : init_str;
+            /* 用 init 创建新 sp 并解析 query，替换空 sp */
+            lxb_url_search_params_destroy(s->sp);
+            s->sp = lxb_url_search_params_init(s->mraw, (const lxb_char_t *)q, strlen(q));
+            if (!s->sp) {
+                JS_FreeCString(ctx, init_str);
+                lexbor_mraw_destroy(s->mraw, true);
+                js_free(ctx, s);
+                return JS_ThrowInternalError(ctx, "URLSearchParams: parse failed");
+            }
+            JS_FreeCString(ctx, init_str);
         } else if (JS_IsObject(argv[0])) {
             qjs_urlsp_obj_t *other = (qjs_urlsp_obj_t *)JS_GetOpaque(argv[0], QJS_CORE_CLASS_ID_URL_SEARCH_PARAMS);
             if (other) {
@@ -898,10 +1031,12 @@ static JSValue qjs_urlsp_delete(JSContext *ctx, JSValueConst this_val, int argc,
     
     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
         const char *value = JS_ToCString(ctx, argv[1]);
-        if (value) {
-            lxb_url_search_params_delete(s->sp, (const lxb_char_t *)name, strlen(name), (const lxb_char_t *)value, strlen(value));
-            JS_FreeCString(ctx, value);
+        if (!value) {
+            JS_FreeCString(ctx, name);
+            return JS_EXCEPTION;
         }
+        lxb_url_search_params_delete(s->sp, (const lxb_char_t *)name, strlen(name), (const lxb_char_t *)value, strlen(value));
+        JS_FreeCString(ctx, value);
     } else {
         lxb_url_search_params_delete(s->sp, (const lxb_char_t *)name, strlen(name), NULL, 0);
     }
@@ -923,7 +1058,8 @@ static JSValue qjs_urlsp_get(JSContext *ctx, JSValueConst this_val, int argc, JS
     
     lexbor_str_t *val = lxb_url_search_params_get(s->sp, (const lxb_char_t *)name, strlen(name));
     JS_FreeCString(ctx, name);
-    if (!val || !val->data || val->length == 0) return JS_NULL;
+    if (!val) return JS_NULL;
+    if (!val->data || val->length == 0) return JS_NewStringLen(ctx, "", 0);
     return JS_NewStringLen(ctx, (const char *)val->data, val->length);
 }
 
@@ -972,12 +1108,12 @@ static JSValue qjs_urlsp_has(JSContext *ctx, JSValueConst this_val, int argc, JS
     bool result;
     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
         const char *value = JS_ToCString(ctx, argv[1]);
-        if (value) {
-            result = lxb_url_search_params_has(s->sp, (const lxb_char_t *)name, strlen(name), (const lxb_char_t *)value, strlen(value));
-            JS_FreeCString(ctx, value);
-        } else {
-            result = false;
+        if (!value) {
+            JS_FreeCString(ctx, name);
+            return JS_EXCEPTION;
         }
+        result = lxb_url_search_params_has(s->sp, (const lxb_char_t *)name, strlen(name), (const lxb_char_t *)value, strlen(value));
+        JS_FreeCString(ctx, value);
     } else {
         result = lxb_url_search_params_has(s->sp, (const lxb_char_t *)name, strlen(name), NULL, 0);
     }
@@ -1043,6 +1179,9 @@ static void qjs_urlsp_iter_finalizer(JSRuntime *rt, JSValue val) {
 static JSValue qjs_urlsp_iter_next(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv) {
     qjs_urlsp_iter_state_t *state = (qjs_urlsp_iter_state_t *)JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_URL_SP_ITER);
     JSValue obj = JS_NewObject(ctx);
+    if (JS_IsException(obj)) {
+        return obj;
+    }
     
     if (!state || !state->current) {
         JS_SetPropertyStr(ctx, obj, "done", JS_TRUE);
@@ -1106,7 +1245,13 @@ static JSValue qjs_create_iterator(JSContext *ctx, JSValueConst this_val, bool i
     if (!JS_IsUndefined(iter_val)) {
         /* Create a function that returns its this (the iterator itself) */
         JSValue self_iter_fn = JS_NewCFunction(ctx, (JSCFunction *)qjs_urlsp_self_iterator, "[Symbol.iterator]", 0);
-        JS_SetProperty(ctx, iterator, JS_ValueToAtom(ctx, iter_val), self_iter_fn);
+        JSAtom iter_atom = JS_ValueToAtom(ctx, iter_val);
+        if (iter_atom != JS_ATOM_NULL) {
+            JS_SetProperty(ctx, iterator, iter_atom, self_iter_fn);
+            JS_FreeAtom(ctx, iter_atom);
+        } else {
+            JS_FreeValue(ctx, self_iter_fn);
+        }
     }
     JS_FreeValue(ctx, iter_val);
     JS_FreeValue(ctx, symbol_obj);
@@ -1195,6 +1340,11 @@ static void qjs_urlsp_sync_to_url(JSContext *ctx, qjs_urlsp_obj_t *s) {
             size_t suffix = h ? strlen(h) : 0;
 
             char *new_href = (char *)malloc(prefix + 1 + qslen + suffix + 1);
+            if (!new_href) {
+                free(href);
+                free(sb.buf);
+                return;
+            }
             memcpy(new_href, href, prefix);
             char *p = new_href + prefix;
             *p++ = '?';

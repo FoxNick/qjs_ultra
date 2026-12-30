@@ -257,6 +257,21 @@ static JSValue qjs_cheerio_from_selector(JSContext *ctx,
                                              clean_len, &count, &borrowed);
     free(clean_sel);
 
+    /* 快路径无过滤时借用索引内部节点数组；一旦要执行 :contains / 位置过滤
+     * 必须复制，否则原地压缩会改写索引条目数组（污染后续查询）。 */
+    if (count > 0 && borrowed &&
+        (contains_text || pos_filter != QJS_POS_NONE)) {
+        lxb_dom_node_t **copy = (lxb_dom_node_t **)malloc(
+            count * sizeof(lxb_dom_node_t *));
+        if (!copy) {
+            free(contains_text);
+            return JS_ThrowOutOfMemory(ctx);
+        }
+        memcpy(copy, nodes, count * sizeof(lxb_dom_node_t *));
+        nodes = copy;
+        borrowed = false;
+    }
+
     /* Apply :contains() filter */
     if (contains_text && count > 0) {
         size_t w = 0;
@@ -327,7 +342,9 @@ static char *qjs_preprocess_selector(const char *sel, size_t len,
     *filter = QJS_POS_NONE;
     *param = 0;
     *contains_text = NULL;
-    char *buf = (char *)malloc(len + 32); /* extra room for :not() expansion */
+    /* [a!=b] (6B) → :not([a=b]) (11B)：最坏接近 2 倍，按 3 倍留余量，
+     * 旧实现 len+32 在多次 != 时堆溢出。 */
+    char *buf = (char *)malloc(len * 3 + 32);
     if (!buf) return NULL;
     size_t bi = 0;
     size_t i = 0;
@@ -421,10 +438,12 @@ static char *qjs_preprocess_selector(const char *sel, size_t len,
                 if (j < len && sel[j] == ')') {
                     size_t tlen = text_end - text_start;
                     *contains_text = (char *)malloc(tlen + 1);
-                    if (*contains_text) {
-                        memcpy(*contains_text, sel + text_start, tlen);
-                        (*contains_text)[tlen] = '\0';
+                    if (!*contains_text) {
+                        free(buf);
+                        return NULL;
                     }
+                    memcpy(*contains_text, sel + text_start, tlen);
+                    (*contains_text)[tlen] = '\0';
                     i = j + 1;
                     continue;
                 }
@@ -549,7 +568,9 @@ static JSValue qjs_doc_call_data(JSContext *ctx, JSValueConst this_val,
     /* If it's already a Cheerio object, re-wrap its nodes */
     qjs_cheerio_t *existing = JS_GetOpaque(arg, QJS_CORE_CLASS_ID_CHEERIO);
     if (existing)
-        return qjs_cheerio_wrap(ctx, doc, existing->nodes, existing->count);
+        /* 节点归属 existing->doc 的 DOM 树：必须继续引用该 doc，
+         * 否则跨文档/临时 $ 包裹时新集合挂错文档，原 doc 释放后节点悬空。 */
+        return qjs_cheerio_wrap(ctx, existing->doc, existing->nodes, existing->count);
 
     const char *str;
     size_t len;
@@ -572,7 +593,10 @@ static JSValue qjs_doc_call_data(JSContext *ctx, JSValueConst this_val,
 
         lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
             cnt * sizeof(lxb_dom_node_t *));
-        if (!nodes) return JS_EXCEPTION;
+        if (!nodes) {
+            JS_ThrowOutOfMemory(ctx);
+            return JS_EXCEPTION;
+        }
         size_t i = 0;
         for (lxb_dom_node_t *c = frag->first_child; c; c = c->next)
             nodes[i++] = c;
@@ -623,8 +647,10 @@ static JSValue qjs_doc_text_data(JSContext *ctx, JSValueConst this_val,
         lxb_dom_document_root(&doc->document->dom_document);
     if (root) {
         size_t len;
-        const lxb_char_t *t = lxb_dom_node_text_content(root, &len);
+        lxb_char_t *t = lxb_dom_node_text_content(root, &len);
         if (t && len > 0) qjs_ser_cb(t, len, &sb);
+        /* text_content 分配 document 文本，必须归还 */
+        if (t) lxb_dom_document_destroy_text(root->owner_document, t);
     }
     return qjs_sb_to_js(ctx, &sb);
 }
@@ -684,6 +710,7 @@ static JSValue qjs_cheerio_load(JSContext *ctx, JSValueConst this_val,
     doc->css_parser = lxb_css_parser_create();
     if (!doc->css_parser ||
         lxb_css_parser_init(doc->css_parser, NULL) != LXB_STATUS_OK) {
+        if (doc->css_parser) lxb_css_parser_destroy(doc->css_parser, true);
         lxb_html_document_destroy(doc->document);
         js_free(ctx, doc);
         return JS_ThrowInternalError(ctx, "failed to create CSS parser");
@@ -692,6 +719,7 @@ static JSValue qjs_cheerio_load(JSContext *ctx, JSValueConst this_val,
     doc->selectors = lxb_selectors_create();
     if (!doc->selectors ||
         lxb_selectors_init(doc->selectors) != LXB_STATUS_OK) {
+        if (doc->selectors) lxb_selectors_destroy(doc->selectors, true);
         lxb_css_parser_destroy(doc->css_parser, true);
         lxb_html_document_destroy(doc->document);
         js_free(ctx, doc);
@@ -724,13 +752,34 @@ static JSValue qjs_cheerio_load(JSContext *ctx, JSValueConst this_val,
     /* Attach .html() / .text() / .root() methods to the function
      * （.text() 为 R21 补：drpy3 htmlParser 的 'body&&Text' 特判依赖它） */
     JSValue html_fn = JS_NewCFunctionData(ctx, qjs_doc_html_data, 0, 0, 1, data);
-    JS_SetPropertyStr(ctx, fn, "html", html_fn);
+    if (JS_IsException(html_fn)) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
+    if (JS_SetPropertyStr(ctx, fn, "html", html_fn) < 0) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
 
     JSValue text_fn = JS_NewCFunctionData(ctx, qjs_doc_text_data, 0, 0, 1, data);
-    JS_SetPropertyStr(ctx, fn, "text", text_fn);
+    if (JS_IsException(text_fn)) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
+    if (JS_SetPropertyStr(ctx, fn, "text", text_fn) < 0) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
 
     JSValue root_fn = JS_NewCFunctionData(ctx, qjs_doc_root_data, 0, 0, 1, data);
-    JS_SetPropertyStr(ctx, fn, "root", root_fn);
+    if (JS_IsException(root_fn)) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
+    if (JS_SetPropertyStr(ctx, fn, "root", root_fn) < 0) {
+        JS_FreeValue(ctx, fn);
+        return JS_EXCEPTION;
+    }
 
     return fn;
 }
@@ -923,8 +972,10 @@ static JSValue qjs_ch_text(JSContext *ctx, JSValueConst this_val,
     qjs_sb_t sb; qjs_sb_init(&sb);
     for (size_t i = 0; i < ch->count; i++) {
         size_t len;
-        const lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &len);
+        lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &len);
         if (t && len > 0) qjs_ser_cb(t, len, &sb);
+        /* 旧实现漏 destroy_text：每次 .text() 每个节点泄漏一块文本 */
+        if (t) lxb_dom_document_destroy_text(ch->nodes[i]->owner_document, t);
     }
     return qjs_sb_to_js(ctx, &sb);
 }
@@ -972,44 +1023,67 @@ static JSValue qjs_ch_attr(JSContext *ctx, JSValueConst this_val,
 
     /* attr({key: val, ...}) — batch set attributes from object */
     if (JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0]) &&
-        !JS_IsArray(ctx, argv[0])) {
+        !JS_IsArray(argv[0])) {
         JSPropertyEnum *props = NULL;
         uint32_t n_props = 0;
         if (JS_GetOwnPropertyNames(ctx, &props, &n_props, argv[0],
-                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-            for (uint32_t p = 0; p < n_props; p++) {
-                JSAtom atom = props[p].atom;
-                const char *kname = JS_AtomToCString(ctx, atom);
-                if (kname) {
-                    JSValue kv = JS_GetProperty(ctx, argv[0], atom);
-                    size_t klen = strlen(kname);
-                    if (JS_IsNull(kv)) {
-                        for (size_t i = 0; i < ch->count; i++)
-                            if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
-                                lxb_dom_element_remove_attribute(
-                                    (lxb_dom_element_t *)ch->nodes[i],
-                                    (const lxb_char_t *)kname, klen);
-                    } else if (!JS_IsUndefined(kv)) {
-                        const char *vstr; size_t vlen;
-                        vstr = JS_ToCStringLen(ctx, &vlen, kv);
-                        if (vstr) {
-                            for (size_t i = 0; i < ch->count; i++)
-                                if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
-                                    lxb_dom_element_set_attribute(
-                                        (lxb_dom_element_t *)ch->nodes[i],
-                                        (const lxb_char_t *)kname, klen,
-                                        (const lxb_char_t *)vstr, vlen);
-                            JS_FreeCString(ctx, vstr);
-                        }
-                    }
+                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
+            return JS_EXCEPTION;
+        }
+        bool failed = false;
+        for (uint32_t p = 0; p < n_props; p++) {
+            JSAtom atom = props[p].atom;
+            const char *kname = JS_AtomToCString(ctx, atom);
+            if (!kname) {
+                failed = true;
+                for (uint32_t q = p; q < n_props; q++)
+                    JS_FreeAtom(ctx, props[q].atom);
+                break;
+            }
+            JSValue kv = JS_GetProperty(ctx, argv[0], atom);
+            size_t klen = strlen(kname);
+            if (JS_IsException(kv)) {
+                JS_FreeValue(ctx, kv);
+                JS_FreeCString(ctx, kname);
+                JS_FreeAtom(ctx, atom);
+                failed = true;
+                for (uint32_t q = p + 1; q < n_props; q++)
+                    JS_FreeAtom(ctx, props[q].atom);
+                break;
+            }
+            if (JS_IsNull(kv)) {
+                for (size_t i = 0; i < ch->count; i++)
+                    if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                        lxb_dom_element_remove_attribute(
+                            (lxb_dom_element_t *)ch->nodes[i],
+                            (const lxb_char_t *)kname, klen);
+            } else if (!JS_IsUndefined(kv)) {
+                const char *vstr; size_t vlen;
+                vstr = JS_ToCStringLen(ctx, &vlen, kv);
+                if (!vstr) {
                     JS_FreeValue(ctx, kv);
                     JS_FreeCString(ctx, kname);
+                    JS_FreeAtom(ctx, atom);
+                    failed = true;
+                    for (uint32_t q = p + 1; q < n_props; q++)
+                        JS_FreeAtom(ctx, props[q].atom);
+                    break;
                 }
-                JS_FreeAtom(ctx, atom);
+                for (size_t i = 0; i < ch->count; i++)
+                    if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                        lxb_dom_element_set_attribute(
+                            (lxb_dom_element_t *)ch->nodes[i],
+                            (const lxb_char_t *)kname, klen,
+                            (const lxb_char_t *)vstr, vlen);
+                JS_FreeCString(ctx, vstr);
             }
-            js_free(ctx, props);
+            JS_FreeValue(ctx, kv);
+            JS_FreeCString(ctx, kname);
+            JS_FreeAtom(ctx, atom);
         }
+        js_free(ctx, props);
         qjs_index_mark_dirty(ch->doc->idx);
+        if (failed) return JS_EXCEPTION;
         return JS_DupValue(ctx, this_val);
     }
 
@@ -1046,19 +1120,27 @@ static JSValue qjs_ch_attr(JSContext *ctx, JSValueConst this_val,
                 JSValue ret = JS_Call(ctx, argv[1], node, 2, args);
                 JS_FreeValue(ctx, args[0]); JS_FreeValue(ctx, args[1]);
                 JS_FreeValue(ctx, node);
-                if (JS_IsException(ret)) { JS_FreeCString(ctx, name); return ret; }
+                if (JS_IsException(ret)) {
+                    qjs_index_mark_dirty(ch->doc->idx);
+                    JS_FreeCString(ctx, name);
+                    return ret;
+                }
                 if (JS_IsNull(ret)) {
                     lxb_dom_element_remove_attribute(el,
                         (const lxb_char_t *)name, nlen);
                 } else {
                     const char *rv; size_t rlen;
                     rv = JS_ToCStringLen(ctx, &rlen, ret);
-                    if (rv) {
-                        lxb_dom_element_set_attribute(el,
-                            (const lxb_char_t *)name, nlen,
-                            (const lxb_char_t *)rv, rlen);
-                        JS_FreeCString(ctx, rv);
+                    if (!rv) {
+                        JS_FreeValue(ctx, ret);
+                        qjs_index_mark_dirty(ch->doc->idx);
+                        JS_FreeCString(ctx, name);
+                        return JS_EXCEPTION;
                     }
+                    lxb_dom_element_set_attribute(el,
+                        (const lxb_char_t *)name, nlen,
+                        (const lxb_char_t *)rv, rlen);
+                    JS_FreeCString(ctx, rv);
                 }
                 JS_FreeValue(ctx, ret);
             }
@@ -1176,12 +1258,20 @@ static JSValue qjs_ch_addClass(JSContext *ctx, JSValueConst this_val,
             JSValue ret = JS_Call(ctx, argv[0], node, 2, args);
             JS_FreeValue(ctx, args[0]); JS_FreeValue(ctx, args[1]);
             JS_FreeValue(ctx, node);
-            if (JS_IsException(ret)) return ret;
+            if (JS_IsException(ret)) {
+                qjs_index_mark_dirty(ch->doc->idx);
+                return ret;
+            }
             const char *cs; size_t cl;
             cs = JS_ToCStringLen(ctx, &cl, ret);
             JS_FreeValue(ctx, ret);
             na = 0;
-            if (cs) { na = qjs_split_cls(cs, cl, add, 32); JS_FreeCString(ctx, cs); }
+            if (!cs) {
+                qjs_index_mark_dirty(ch->doc->idx);
+                return JS_EXCEPTION;
+            }
+            na = qjs_split_cls(cs, cl, add, 32);
+            JS_FreeCString(ctx, cs);
         } else {
             memcpy(add, add_static, sizeof(add_static));
             na = na_static;
@@ -1189,16 +1279,24 @@ static JSValue qjs_ch_addClass(JSContext *ctx, JSValueConst this_val,
 
         size_t cur_len;
         const lxb_char_t *cur = lxb_dom_element_class(el, &cur_len);
-        char nc[4096]; size_t pos = 0;
-        if (cur && cur_len > 0) { memcpy(nc, cur, cur_len); pos = cur_len; }
+        /* 32 个 token × 255 字节 + 分隔符最大约 8KB；按 8193 分配并
+         * 对原 class 长度 clamp，修复超长 class 属性栈溢出。 */
+        char nc[8193]; size_t pos = 0;
+        if (cur && cur_len > 0) {
+            size_t copy_len = cur_len < sizeof(nc) - 1 ? cur_len : sizeof(nc) - 1;
+            memcpy(nc, cur, copy_len); pos = copy_len;
+        }
         for (int c = 0; c < na; c++) {
             char ex[32][256]; int ne = qjs_split_cls(nc, pos, ex, 32);
             bool found = false;
             for (int e = 0; e < ne; e++) if (strcmp(ex[e], add[c])==0) { found=true; break; }
             if (!found) {
-                if (pos > 0 && pos < sizeof(nc)) nc[pos++] = ' ';
                 size_t al = strlen(add[c]);
-                if (pos + al < sizeof(nc)) { memcpy(nc+pos, add[c], al); pos += al; }
+                size_t need = al + (pos > 0 ? 1 : 0);
+                if (pos + need < sizeof(nc)) {
+                    if (pos > 0) nc[pos++] = ' ';
+                    memcpy(nc + pos, add[c], al); pos += al;
+                }
             }
         }
         nc[pos] = '\0';
@@ -1244,13 +1342,16 @@ static JSValue qjs_ch_removeClass(JSContext *ctx, JSValueConst this_val,
         const lxb_char_t *cur = lxb_dom_element_class(el, &cur_len);
         if (!cur || cur_len == 0) continue;
         char ex[32][256]; int ne = qjs_split_cls((const char*)cur, cur_len, ex, 32);
-        char nc[4096]; size_t pos = 0;
+        char nc[8193]; size_t pos = 0;
         for (int e = 0; e < ne; e++) {
             bool rem = false;
             for (int r = 0; r < nr; r++) if (strcmp(ex[e], rm[r])==0) { rem=true; break; }
             if (!rem) {
+                size_t el2 = strlen(ex[e]);
+                size_t need = el2 + (pos > 0 ? 1 : 0);
+                if (pos + need >= sizeof(nc)) break;
                 if (pos > 0) nc[pos++] = ' ';
-                size_t el2 = strlen(ex[e]); memcpy(nc+pos, ex[e], el2); pos += el2;
+                memcpy(nc+pos, ex[e], el2); pos += el2;
             }
         }
         nc[pos] = '\0';
@@ -1280,8 +1381,11 @@ static JSValue qjs_ch_toggleClass(JSContext *ctx, JSValueConst this_val,
         lxb_dom_element_t *el = (lxb_dom_element_t *)ch->nodes[i];
         size_t cur_len;
         const lxb_char_t *cur = lxb_dom_element_class(el, &cur_len);
-        char nc[4096]; size_t pos = 0;
-        if (cur && cur_len > 0) { memcpy(nc, cur, cur_len); pos = cur_len; }
+        char nc[8193]; size_t pos = 0;
+        if (cur && cur_len > 0) {
+            size_t copy_len = cur_len < sizeof(nc) - 1 ? cur_len : sizeof(nc) - 1;
+            memcpy(nc, cur, copy_len); pos = copy_len;
+        }
         for (int t = 0; t < nt; t++) {
             char ex[32][256]; int ne = qjs_split_cls(nc, pos, ex, 32);
             bool found = false; int found_idx = -1;
@@ -1289,19 +1393,24 @@ static JSValue qjs_ch_toggleClass(JSContext *ctx, JSValueConst this_val,
                 if (strcmp(ex[e], tg[t])==0) { found=true; found_idx=e; break; }
             if (found) {
                 /* remove this class: rebuild without found_idx */
-                char nc2[4096]; size_t pos2 = 0;
+                char nc2[8193]; size_t pos2 = 0;
                 for (int e = 0; e < ne; e++) {
                     if (e == found_idx) continue;
-                    if (pos2 > 0) nc2[pos2++] = ' ';
                     size_t el2 = strlen(ex[e]);
+                    size_t need = el2 + (pos2 > 0 ? 1 : 0);
+                    if (pos2 + need >= sizeof(nc2)) break;
+                    if (pos2 > 0) nc2[pos2++] = ' ';
                     memcpy(nc2+pos2, ex[e], el2); pos2 += el2;
                 }
                 memcpy(nc, nc2, pos2); pos = pos2;
             } else {
                 /* add this class */
-                if (pos > 0 && pos < sizeof(nc)) nc[pos++] = ' ';
                 size_t al = strlen(tg[t]);
-                if (pos + al < sizeof(nc)) { memcpy(nc+pos, tg[t], al); pos += al; }
+                size_t need = al + (pos > 0 ? 1 : 0);
+                if (pos + need < sizeof(nc)) {
+                    if (pos > 0) nc[pos++] = ' ';
+                    memcpy(nc+pos, tg[t], al); pos += al;
+                }
             }
         }
         nc[pos] = '\0';
@@ -1344,6 +1453,7 @@ static JSValue qjs_ch_parent(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         ch->count * sizeof(lxb_dom_node_t *));
     if (!nodes) return JS_EXCEPTION;
@@ -1373,11 +1483,10 @@ static JSValue qjs_ch_children(JSContext *ctx, JSValueConst this_val,
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         const char *sel; size_t sl;
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-            JS_FreeCString(ctx, sel);
-        }
+        if (!sel) return JS_EXCEPTION;
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
+        JS_FreeCString(ctx, sel);
     }
 
     /* cheerio children() only returns element nodes */
@@ -1413,6 +1522,7 @@ static JSValue qjs_ch_next(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         ch->count * sizeof(lxb_dom_node_t *));
     if (!nodes) return JS_EXCEPTION;
@@ -1429,6 +1539,7 @@ static JSValue qjs_ch_prev(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         ch->count * sizeof(lxb_dom_node_t *));
     if (!nodes) return JS_EXCEPTION;
@@ -1446,6 +1557,7 @@ static JSValue qjs_ch_siblings(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     size_t cap = ch->count * 4;
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         cap * sizeof(lxb_dom_node_t *));
@@ -1615,10 +1727,13 @@ static JSValue qjs_ch_remove(JSContext *ctx, JSValueConst this_val,
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         const char *sel; size_t sl;
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-            JS_FreeCString(ctx, sel);
+        if (!sel) return JS_EXCEPTION;
+        list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
+        JS_FreeCString(ctx, sel);
+        if (!list) {
+            /* 非法 selector 不能退化成「无条件删除全部节点」 */
+            return JS_ThrowSyntaxError(ctx, "invalid selector");
         }
     }
 
@@ -1677,12 +1792,11 @@ static JSValue qjs_ch_val(JSContext *ctx, JSValueConst this_val,
                 const char *v; size_t vl;
                 v = JS_ToCStringLen(ctx, &vl, ret);
                 JS_FreeValue(ctx, ret);
-                if (v) {
-                    lxb_dom_element_set_attribute(el,
-                        (const lxb_char_t*)"value", 5,
-                        (const lxb_char_t*)v, vl);
-                    JS_FreeCString(ctx, v);
-                }
+                if (!v) return JS_EXCEPTION;
+                lxb_dom_element_set_attribute(el,
+                    (const lxb_char_t*)"value", 5,
+                    (const lxb_char_t*)v, vl);
+                JS_FreeCString(ctx, v);
             }
             return JS_DupValue(ctx, this_val);
         }
@@ -1791,6 +1905,7 @@ static JSValue qjs_ch_filter(JSContext *ctx, JSValueConst this_val,
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
     if (argc < 1) return JS_DupValue(ctx, this_val);
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
 
     /* filter(function(i, el)) — keep elements where function returns truthy */
     if (JS_IsFunction(ctx, argv[0])) {
@@ -1849,6 +1964,7 @@ static JSValue qjs_ch_not(JSContext *ctx, JSValueConst this_val,
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
     if (argc < 1) return JS_DupValue(ctx, this_val);
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
 
     /* not(function(i, el)) — remove elements where function returns truthy */
     if (JS_IsFunction(ctx, argv[0])) {
@@ -2277,18 +2393,22 @@ static JSValue qjs_ch_prop(JSContext *ctx, JSValueConst this_val,
         /* Setter - only support tagName (read-only), class, id */
         const char *val; size_t vlen;
         val = JS_ToCStringLen(ctx, &vlen, argv[1]);
-        if (val) {
-            for (size_t i = 0; i < ch->count; i++) {
-                if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT) {
-                    lxb_dom_element_set_attribute(
-                        (lxb_dom_element_t *)ch->nodes[i],
-                        (const lxb_char_t *)name, nlen,
-                        (const lxb_char_t *)val, vlen);
-                }
-            }
-            JS_FreeCString(ctx, val);
+        if (!val) {
+            JS_FreeCString(ctx, name);
+            return JS_EXCEPTION;
         }
+        for (size_t i = 0; i < ch->count; i++) {
+            if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT) {
+                lxb_dom_element_set_attribute(
+                    (lxb_dom_element_t *)ch->nodes[i],
+                    (const lxb_char_t *)name, nlen,
+                    (const lxb_char_t *)val, vlen);
+            }
+        }
+        JS_FreeCString(ctx, val);
         JS_FreeCString(ctx, name);
+        /* prop('id'/'class', ...) 会改索引缓存字段，必须失效快路径 */
+        qjs_index_mark_dirty(ch->doc->idx);
         return JS_DupValue(ctx, this_val);
     }
 
@@ -2332,8 +2452,9 @@ static JSValue qjs_ch_prop(JSContext *ctx, JSValueConst this_val,
         qjs_sb_t sb; qjs_sb_init(&sb);
         for (size_t i = 0; i < ch->count; i++) {
             size_t len;
-            const lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &len);
+            lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &len);
             if (t && len > 0) qjs_ser_cb(t, len, &sb);
+            if (t) lxb_dom_document_destroy_text(ch->nodes[i]->owner_document, t);
         }
         ret = qjs_sb_to_js(ctx, &sb);
     } else {
@@ -2363,39 +2484,62 @@ static JSValue qjs_ch_data(JSContext *ctx, JSValueConst this_val,
 
     /* data({key: val, ...}) — batch set from object */
     if (JS_IsObject(argv[0]) && !JS_IsFunction(ctx, argv[0]) &&
-        !JS_IsArray(ctx, argv[0])) {
+        !JS_IsArray(argv[0])) {
         JSPropertyEnum *props = NULL;
         uint32_t n_props = 0;
         if (JS_GetOwnPropertyNames(ctx, &props, &n_props, argv[0],
-                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
-            for (uint32_t p = 0; p < n_props; p++) {
-                JSAtom atom = props[p].atom;
-                const char *kname = JS_AtomToCString(ctx, atom);
-                if (kname) {
-                    JSValue kv = JS_GetProperty(ctx, argv[0], atom);
-                    if (!JS_IsUndefined(kv) && !JS_IsNull(kv)) {
-                        const char *vstr; size_t vlen;
-                        vstr = JS_ToCStringLen(ctx, &vlen, kv);
-                        if (vstr) {
-                            char attr_name[256];
-                            snprintf(attr_name, sizeof(attr_name), "data-%s", kname);
-                            for (size_t i = 0; i < ch->count; i++)
-                                if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
-                                    lxb_dom_element_set_attribute(
-                                        (lxb_dom_element_t *)ch->nodes[i],
-                                        (const lxb_char_t *)attr_name, strlen(attr_name),
-                                        (const lxb_char_t *)vstr, vlen);
-                            JS_FreeCString(ctx, vstr);
-                        }
-                    }
+                JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) != 0) {
+            return JS_EXCEPTION;
+        }
+        bool failed = false;
+        for (uint32_t p = 0; p < n_props; p++) {
+            JSAtom atom = props[p].atom;
+            const char *kname = JS_AtomToCString(ctx, atom);
+            if (!kname) {
+                failed = true;
+                for (uint32_t q = p; q < n_props; q++)
+                    JS_FreeAtom(ctx, props[q].atom);
+                break;
+            }
+            JSValue kv = JS_GetProperty(ctx, argv[0], atom);
+            if (JS_IsException(kv)) {
+                JS_FreeValue(ctx, kv);
+                JS_FreeCString(ctx, kname);
+                JS_FreeAtom(ctx, atom);
+                failed = true;
+                for (uint32_t q = p + 1; q < n_props; q++)
+                    JS_FreeAtom(ctx, props[q].atom);
+                break;
+            }
+            if (!JS_IsUndefined(kv) && !JS_IsNull(kv)) {
+                const char *vstr; size_t vlen;
+                vstr = JS_ToCStringLen(ctx, &vlen, kv);
+                if (!vstr) {
                     JS_FreeValue(ctx, kv);
                     JS_FreeCString(ctx, kname);
+                    JS_FreeAtom(ctx, atom);
+                    failed = true;
+                    for (uint32_t q = p + 1; q < n_props; q++)
+                        JS_FreeAtom(ctx, props[q].atom);
+                    break;
                 }
-                JS_FreeAtom(ctx, atom);
+                char attr_name[256];
+                snprintf(attr_name, sizeof(attr_name), "data-%s", kname);
+                for (size_t i = 0; i < ch->count; i++)
+                    if (ch->nodes[i]->type == LXB_DOM_NODE_TYPE_ELEMENT)
+                        lxb_dom_element_set_attribute(
+                            (lxb_dom_element_t *)ch->nodes[i],
+                            (const lxb_char_t *)attr_name, strlen(attr_name),
+                            (const lxb_char_t *)vstr, vlen);
+                JS_FreeCString(ctx, vstr);
             }
-            js_free(ctx, props);
+            JS_FreeValue(ctx, kv);
+            JS_FreeCString(ctx, kname);
+            JS_FreeAtom(ctx, atom);
         }
+        js_free(ctx, props);
         qjs_index_mark_dirty(ch->doc->idx);
+        if (failed) return JS_EXCEPTION;
         return JS_DupValue(ctx, this_val);
     }
 
@@ -2500,6 +2644,7 @@ static JSValue qjs_ch_nextAll(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
 
     /* Parse optional selector filter — cheerio: nextAll(selector) only
        returns following siblings that match the selector. */
@@ -2507,11 +2652,10 @@ static JSValue qjs_ch_nextAll(JSContext *ctx, JSValueConst this_val,
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         const char *sel; size_t sl;
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-            JS_FreeCString(ctx, sel);
-        }
+        if (!sel) return JS_EXCEPTION;
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
+        JS_FreeCString(ctx, sel);
     }
 
     size_t cap = ch->count * 8;
@@ -2556,6 +2700,7 @@ static JSValue qjs_ch_prevAll(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
 
     /* Parse optional selector filter — cheerio: prevAll(selector) only
        returns preceding siblings that match the selector. */
@@ -2563,11 +2708,10 @@ static JSValue qjs_ch_prevAll(JSContext *ctx, JSValueConst this_val,
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         const char *sel; size_t sl;
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-            JS_FreeCString(ctx, sel);
-        }
+        if (!sel) return JS_EXCEPTION;
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
+        JS_FreeCString(ctx, sel);
     }
 
     size_t cap = ch->count * 8;
@@ -2612,25 +2756,27 @@ static JSValue qjs_ch_nextUntil(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     const char *sel = NULL; size_t sl = 0;
     lxb_css_selector_list_t *until_list = NULL;
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            until_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-        }
+        if (!sel) return JS_EXCEPTION;
+        until_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
     }
     /* Second argument is a filter selector — only include matching nodes */
     lxb_css_selector_list_t *filter_list = NULL;
     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
         const char *fsel; size_t fsl;
         fsel = JS_ToCStringLen(ctx, &fsl, argv[1]);
-        if (fsel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)fsel, fsl);
-            JS_FreeCString(ctx, fsel);
+        if (!fsel) {
+            if (sel) JS_FreeCString(ctx, sel);
+            return JS_EXCEPTION;
         }
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)fsel, fsl);
+        JS_FreeCString(ctx, fsel);
     }
     size_t cap = ch->count * 8;
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
@@ -2682,17 +2828,17 @@ static JSValue qjs_ch_parents(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
 
     /* Parse optional selector filter */
     lxb_css_selector_list_t *filter_list = NULL;
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         const char *sel; size_t sl;
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-            JS_FreeCString(ctx, sel);
-        }
+        if (!sel) return JS_EXCEPTION;
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
+        JS_FreeCString(ctx, sel);
     }
 
     size_t cap = ch->count * 32;
@@ -2735,25 +2881,27 @@ static JSValue qjs_ch_parentsUntil(JSContext *ctx, JSValueConst this_val,
 {
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
+    if (ch->count == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     const char *sel = NULL; size_t sl = 0;
     lxb_css_selector_list_t *until_list = NULL;
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
         sel = JS_ToCStringLen(ctx, &sl, argv[0]);
-        if (sel) {
-            until_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)sel, sl);
-        }
+        if (!sel) return JS_EXCEPTION;
+        until_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)sel, sl);
     }
     /* Second argument is a filter selector — only include matching nodes */
     lxb_css_selector_list_t *filter_list = NULL;
     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
         const char *fsel; size_t fsl;
         fsel = JS_ToCStringLen(ctx, &fsl, argv[1]);
-        if (fsel) {
-            filter_list = lxb_css_selectors_parse_relative_list(
-                ch->doc->css_parser, (const lxb_char_t *)fsel, fsl);
-            JS_FreeCString(ctx, fsel);
+        if (!fsel) {
+            if (sel) JS_FreeCString(ctx, sel);
+            return JS_EXCEPTION;
         }
+        filter_list = lxb_css_selectors_parse_relative_list(
+            ch->doc->css_parser, (const lxb_char_t *)fsel, fsl);
+        JS_FreeCString(ctx, fsel);
     }
     size_t cap = ch->count * 32;
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
@@ -2810,8 +2958,8 @@ static JSValue qjs_ch_slice(JSContext *ctx, JSValueConst this_val,
     qjs_cheerio_t *ch = JS_GetOpaque(this_val, QJS_CORE_CLASS_ID_CHEERIO);
     if (!ch) return JS_ThrowInternalError(ctx, "not a cheerio object");
     int32_t start = 0, end = (int32_t)ch->count;
-    if (argc >= 1) JS_ToInt32(ctx, &start, argv[0]);
-    if (argc >= 2) JS_ToInt32(ctx, &end, argv[1]);
+    if (argc >= 1 && JS_ToInt32(ctx, &start, argv[0]) < 0) return JS_EXCEPTION;
+    if (argc >= 2 && JS_ToInt32(ctx, &end, argv[1]) < 0) return JS_EXCEPTION;
     if (start < 0) start += (int32_t)ch->count;
     if (end < 0) end += (int32_t)ch->count;
     if (start < 0) start = 0;
@@ -2832,6 +2980,7 @@ static JSValue qjs_ch_add(JSContext *ctx, JSValueConst this_val,
     qjs_cheerio_t *new_ch = JS_GetOpaque(argv[0], QJS_CORE_CLASS_ID_CHEERIO);
     if (new_ch) {
         size_t total = ch->count + new_ch->count;
+        if (total == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
         lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
             total * sizeof(lxb_dom_node_t *));
         if (!nodes) return JS_EXCEPTION;
@@ -2885,6 +3034,7 @@ static JSValue qjs_ch_add(JSContext *ctx, JSValueConst this_val,
     if (!sel_ch) return ret;
 
     size_t total = ch->count + sel_ch->count;
+    if (total == 0) { JS_FreeValue(ctx, ret); return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0); }
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         total * sizeof(lxb_dom_node_t *));
     if (!nodes) { JS_FreeValue(ctx, ret); return JS_EXCEPTION; }
@@ -2928,8 +3078,11 @@ static JSValue qjs_ch_textSet(JSContext *ctx, JSValueConst this_val,
             /* get old text content */
             JSValue oldt = JS_UNDEFINED;
             size_t tlen;
-            const lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &tlen);
-            if (t) oldt = JS_NewStringLen(ctx, (const char *)t, tlen);
+            lxb_char_t *t = lxb_dom_node_text_content(ch->nodes[i], &tlen);
+            if (t) {
+                oldt = JS_NewStringLen(ctx, (const char *)t, tlen);
+                lxb_dom_document_destroy_text(ch->nodes[i]->owner_document, t);
+            }
             JSValue node = qjs_cheerio_wrap(ctx, ch->doc, &ch->nodes[i], 1);
             JSValue args[2] = { JS_NewInt32(ctx, (int32_t)i), oldt };
             JSValue ret = JS_Call(ctx, argv[0], node, 2, args);
@@ -2939,15 +3092,14 @@ static JSValue qjs_ch_textSet(JSContext *ctx, JSValueConst this_val,
             const char *txt; size_t tl;
             txt = JS_ToCStringLen(ctx, &tl, ret);
             JS_FreeValue(ctx, ret);
-            if (txt) {
-                lxb_dom_node_t *c = ch->nodes[i]->first_child;
-                while (c) { lxb_dom_node_t *n = c->next; lxb_dom_node_remove(c); c = n; }
-                lxb_dom_text_t *tn = lxb_dom_document_create_text_node(
-                    &ch->doc->document->dom_document,
-                    (const lxb_char_t *)txt, tl);
-                if (tn) lxb_dom_node_insert_child(ch->nodes[i], (lxb_dom_node_t *)tn);
-                JS_FreeCString(ctx, txt);
-            }
+            if (!txt) return JS_EXCEPTION;
+            lxb_dom_node_t *c = ch->nodes[i]->first_child;
+            while (c) { lxb_dom_node_t *n = c->next; lxb_dom_node_remove(c); c = n; }
+            lxb_dom_text_t *tn = lxb_dom_document_create_text_node(
+                &ch->doc->document->dom_document,
+                (const lxb_char_t *)txt, tl);
+            if (tn) lxb_dom_node_insert_child(ch->nodes[i], (lxb_dom_node_t *)tn);
+            JS_FreeCString(ctx, txt);
         }
         qjs_index_mark_dirty(ch->doc->idx);
         return JS_DupValue(ctx, this_val);
@@ -3127,6 +3279,7 @@ static JSValue qjs_ch_addBack(JSContext *ctx, JSValueConst this_val,
 
     /* Combine current + prev (dedup) */
     size_t total = ch->count + prev_count;
+    if (total == 0) return qjs_cheerio_wrap(ctx, ch->doc, NULL, 0);
     lxb_dom_node_t **nodes = (lxb_dom_node_t **)js_malloc(ctx,
         total * sizeof(lxb_dom_node_t *));
     if (!nodes) return JS_EXCEPTION;

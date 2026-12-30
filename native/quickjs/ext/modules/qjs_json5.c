@@ -296,6 +296,39 @@ static JSValue j5_parse_value(J5Parser *p, int depth)
     }
 }
 
+/*
+ * C 侧 JSON5 解析入口（供 JS_ParseJSON2(..., JS_PARSE_JSON_EXT) 兼容层使用）。
+ * 返回解析后的 JSValue；失败返回 JS_EXCEPTION（已设置异常）。
+ */
+JSValue qjs_json5_parse_text(JSContext *ctx, const char *buf, size_t len)
+{
+    J5Parser p;
+    JSValue val;
+
+    memset(&p, 0, sizeof(p));
+    p.ctx = ctx;
+    pdjson_open_null(&p.stream);
+    pdjson_set_allocator(&p.stream, &j5_allocator, ctx);
+    pdjson_set_language(&p.stream, PDJSON_LANGUAGE_JSON5);
+    pdjson_reopen_buffer(&p.stream, buf, len);
+
+    val = j5_parse_value(&p, 0);
+    if (!JS_IsException(val)) {
+        /* 顶层值之后只允许空白；非流式模式下多值/尾随垃圾报错 */
+        enum pdjson_type t = pdjson_next(&p.stream);
+        if (t != PDJSON_DONE) {
+            JS_FreeValue(ctx, val);
+            val = t == PDJSON_ERROR
+                      ? j5_throw_parse_error(&p)
+                      : JS_ThrowSyntaxError(ctx,
+                            "JSON5: unexpected trailing characters");
+        }
+    }
+
+    pdjson_close(&p.stream);
+    return val;
+}
+
 /* ------------------------------------------------------------------ */
 /* reviver（与 JSON.parse 相同的内部化语义）                          */
 /* ------------------------------------------------------------------ */
@@ -312,20 +345,13 @@ static JSValue j5_internalize(JSContext *ctx, JSValueConst holder,
     }
 
     if (JS_IsObject(val)) {
-        if (JS_IsArray(ctx, val)) {
-            JSValue len_val = JS_GetPropertyStr(ctx, val, "length");
+        if (JS_IsArray(val)) {
             uint32_t len = 0;
             uint32_t i;
-            if (JS_IsException(len_val)) {
+            if (qjs_get_length_u32(ctx, val, &len) != 0) {
                 JS_FreeValue(ctx, val);
                 return JS_EXCEPTION;
             }
-            if (JS_ToUint32(ctx, &len, len_val)) {
-                JS_FreeValue(ctx, len_val);
-                JS_FreeValue(ctx, val);
-                return JS_EXCEPTION;
-            }
-            JS_FreeValue(ctx, len_val);
             for (i = 0; i < len; i++) {
                 JSValue child = JS_GetPropertyUint32(ctx, val, i);
                 JSValue new_val, keyv;

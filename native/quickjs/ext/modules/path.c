@@ -17,11 +17,14 @@
 #define PATH_SEPARATOR_STR "\\"
 #define PATH_DELIMITER ';'
 #define IS_PATH_SEPARATOR(c) ((c) == '\\' || (c) == '/')
+/* strtok 用全局静态状态，多 isolate 并发调用 path.* 会互相踩状态 */
+#define qjs_strtok_r strtok_s
 #else
 #define PATH_SEPARATOR '/'
 #define PATH_SEPARATOR_STR "/"
 #define PATH_DELIMITER ':'
 #define IS_PATH_SEPARATOR(c) ((c) == '/')
+#define qjs_strtok_r strtok_r
 #endif
 
 // Helper: Check if path is absolute
@@ -84,12 +87,13 @@ static char* normalize_path(const char* path) {
   char* segments[256];  // Max 256 path segments
   int segment_count = 0;
 
-  // Split path into segments
-  char* token = strtok(normalized, PATH_SEPARATOR_STR);
+  // Split path into segments（strtok_r：避免跨 isolate 共享静态状态）
+  char* saveptr = NULL;
+  char* token = qjs_strtok_r(normalized, PATH_SEPARATOR_STR, &saveptr);
   while (token && segment_count < 256) {
     if (strcmp(token, ".") == 0) {
       // Skip . segments
-      token = strtok(NULL, PATH_SEPARATOR_STR);
+      token = qjs_strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
       continue;
     }
 
@@ -108,7 +112,7 @@ static char* normalize_path(const char* path) {
       segments[segment_count++] = token;
     }
 
-    token = strtok(NULL, PATH_SEPARATOR_STR);
+    token = qjs_strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
   }
 
   // Rebuild path
@@ -197,10 +201,16 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
   // Normalize separators and resolve . and .. segments
   char* temp_normalized = normalize_separators(result);
   free(result);
+  if (!temp_normalized) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
 
   // Then apply full normalization to handle . and .. segments
   char* fully_normalized = normalize_path(temp_normalized);
   free(temp_normalized);
+  if (!fully_normalized) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
 
   JSValue ret = JS_NewString(ctx, fully_normalized);
   free(fully_normalized);
@@ -219,11 +229,17 @@ static JSValue js_path_resolve(JSContext* ctx, JSValueConst this_val, int argc, 
       return JS_EXCEPTION;
 
     if (*path) {
+      size_t path_len = strlen(path);
+      size_t sep_len = (resolved[0] && !IS_PATH_SEPARATOR(path[path_len - 1])) ? 1 : 0;
+      if (path_len + sep_len + strlen(resolved) >= sizeof(resolved)) {
+        JS_FreeCString(ctx, path);
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       if (resolved[0]) {
         // Prepend path separator if needed
         char temp[4096];
         snprintf(temp, sizeof(temp), "%s%s%s", path,
-                 IS_PATH_SEPARATOR(path[strlen(path) - 1]) ? "" : PATH_SEPARATOR_STR, resolved);
+                 IS_PATH_SEPARATOR(path[path_len - 1]) ? "" : PATH_SEPARATOR_STR, resolved);
         strcpy(resolved, temp);
       } else {
         strcpy(resolved, path);
@@ -239,6 +255,9 @@ static JSValue js_path_resolve(JSContext* ctx, JSValueConst this_val, int argc, 
   if (!absolute) {
     char cwd[2048];
     if (getcwd(cwd, sizeof(cwd))) {
+      if (strlen(cwd) + 1 + strlen(resolved) >= sizeof(resolved)) {
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       char temp[4096];
       snprintf(temp, sizeof(temp), "%s%s%s", cwd, PATH_SEPARATOR_STR, resolved);
       strcpy(resolved, temp);
@@ -247,6 +266,9 @@ static JSValue js_path_resolve(JSContext* ctx, JSValueConst this_val, int argc, 
 
   // Normalize the result (resolves . and .. segments)
   char* normalized = normalize_path(resolved);
+  if (!normalized) {
+    return JS_ThrowOutOfMemory(ctx);
+  }
   JSValue ret = JS_NewString(ctx, normalized);
   free(normalized);
   return ret;
@@ -334,6 +356,10 @@ static JSValue js_path_dirname(JSContext* ctx, JSValueConst this_val, int argc, 
   } else {
     // Return everything before the last separator
     char* dir = malloc(last_sep + 1);
+    if (!dir) {
+      JS_FreeCString(ctx, path);
+      return JS_ThrowOutOfMemory(ctx);
+    }
     memcpy(dir, path, last_sep);
     dir[last_sep] = '\0';
     result = JS_NewString(ctx, dir);
@@ -375,6 +401,10 @@ static JSValue js_path_basename(JSContext* ctx, JSValueConst this_val, int argc,
   // Extract basename
   size_t basename_len = len - start;
   char* basename = malloc(basename_len + 1);
+  if (!basename) {
+    JS_FreeCString(ctx, path);
+    return JS_ThrowOutOfMemory(ctx);
+  }
   memcpy(basename, path + start, basename_len);
   basename[basename_len] = '\0';
 
@@ -476,22 +506,52 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   if (!is_absolute_path(from_normalized)) {
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) {
+      if (strlen(cwd) + 1 + strlen(from_normalized) >= sizeof(from_abs)) {
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       snprintf(from_abs, sizeof(from_abs), "%s%s%s", cwd, PATH_SEPARATOR_STR, from_normalized);
     } else {
+      if (strlen(from_normalized) >= sizeof(from_abs)) {
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       strcpy(from_abs, from_normalized);
     }
   } else {
+    if (strlen(from_normalized) >= sizeof(from_abs)) {
+      free(from_normalized);
+      free(to_normalized);
+      return JS_ThrowRangeError(ctx, "path too long");
+    }
     strcpy(from_abs, from_normalized);
   }
 
   if (!is_absolute_path(to_normalized)) {
     char cwd[4096];
     if (getcwd(cwd, sizeof(cwd))) {
+      if (strlen(cwd) + 1 + strlen(to_normalized) >= sizeof(to_abs)) {
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       snprintf(to_abs, sizeof(to_abs), "%s%s%s", cwd, PATH_SEPARATOR_STR, to_normalized);
     } else {
+      if (strlen(to_normalized) >= sizeof(to_abs)) {
+        free(from_normalized);
+        free(to_normalized);
+        return JS_ThrowRangeError(ctx, "path too long");
+      }
       strcpy(to_abs, to_normalized);
     }
   } else {
+    if (strlen(to_normalized) >= sizeof(to_abs)) {
+      free(from_normalized);
+      free(to_normalized);
+      return JS_ThrowRangeError(ctx, "path too long");
+    }
     strcpy(to_abs, to_normalized);
   }
 
@@ -507,22 +567,24 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
   char* to_segments[256];
   int from_count = 0, to_count = 0;
 
-  // Split from path
-  char* token = strtok(from_copy, PATH_SEPARATOR_STR);
+  // Split from path（strtok_r：避免跨 isolate 共享静态状态）
+  char* saveptr = NULL;
+  char* token = qjs_strtok_r(from_copy, PATH_SEPARATOR_STR, &saveptr);
   while (token && from_count < 256) {
     if (*token) {  // Skip empty segments
       from_segments[from_count++] = strdup(token);
     }
-    token = strtok(NULL, PATH_SEPARATOR_STR);
+    token = qjs_strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
   }
 
   // Split to path
-  token = strtok(to_copy, PATH_SEPARATOR_STR);
+  saveptr = NULL;
+  token = qjs_strtok_r(to_copy, PATH_SEPARATOR_STR, &saveptr);
   while (token && to_count < 256) {
     if (*token) {  // Skip empty segments
       to_segments[to_count++] = strdup(token);
     }
-    token = strtok(NULL, PATH_SEPARATOR_STR);
+    token = qjs_strtok_r(NULL, PATH_SEPARATOR_STR, &saveptr);
   }
 
   // Find common prefix

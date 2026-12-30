@@ -13,6 +13,7 @@
  * 构建：与 quickjs-ng（quickjs.a）一起编译为动态库。
  */
 #include "quickjs.h"
+#include "qjs_turbo_compat.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -160,9 +161,9 @@ static int64_t qjs_now_ms(void) {
 }
 #endif
 
-static int qjs_interrupt_handler(JSRuntime *rt, void *opaque) {
+static int qjs_interrupt_handler(JSContext *ctx, void *opaque) {
   QjsRuntimeCtl *ctl = (QjsRuntimeCtl *)opaque;
-  (void)rt;
+  (void)ctx;
   if (!ctl) return 0;
   if (atomic_load(&ctl->interrupt)) return 1;
   if (atomic_load(&ctl->has_deadline)) {
@@ -183,8 +184,10 @@ static char *qjs_format_rejection(JSContext *ctx, JSValueConst reason) {
   char *out = NULL;
   int32_t out_len = 0;
   if (qjs_to_cstring(ctx, &v, &out, &out_len) != 0) {
-    JSValue exc = JS_GetException(ctx);
-    JS_FreeValue(ctx, exc);
+    if (JS_HasException(ctx)) {
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+    }
     return NULL;
   }
   return out;
@@ -278,9 +281,12 @@ QJS_API void qjs_update_stack_top(void *rt_ptr) {
 QJS_API JSRuntime *qjs_new_runtime(void) { return JS_NewRuntime(); }
 
 QJS_API void qjs_free_runtime(JSRuntime *rt) {
-  /* 先回收控制块再释放 runtime（未安装 ctl 的旧调用方 opaque 为 NULL，无害） */
+  /* 先摘除 runtime 回调再回收控制块，避免释放过程中 finalizer/GC 触发
+   * 回调访问已释放的 ctl（未安装 ctl 的旧调用方 opaque 为 NULL，无害）。 */
   QjsRuntimeCtl *ctl = rt ? (QjsRuntimeCtl *)JS_GetRuntimeOpaque(rt) : NULL;
   if (ctl) {
+    JS_SetInterruptHandler(rt, NULL, NULL);
+    JS_SetHostPromiseRejectionTracker(rt, NULL, NULL);
     for (int i = 0; i < ctl->rej_count; i++) {
       free(ctl->rej[(ctl->rej_head + i) % QJS_REJ_CAP]);
     }
@@ -290,9 +296,26 @@ QJS_API void qjs_free_runtime(JSRuntime *rt) {
   JS_FreeRuntime(rt);
 }
 
-QJS_API JSContext *qjs_new_context(JSRuntime *rt) { return JS_NewContext(rt); }
+QJS_API JSContext *qjs_new_context(JSRuntime *rt) {
+  JSContext *ctx = JS_NewContext(rt);
+  if (!ctx) return NULL;
+  /* QuickJS-Turbo 不在 JS_NewContext 内部挂钩 ext；由业务层显式安装全部
+   * 扩展模块（Buffer/zlib/fs/crypto/webcrypto/sqlite/wasm/path/HTML/URL/
+   * TextCodec 及 JS 封装库）。失败时 ctx 已设置异常。 */
+  if (!qjs_ext_install_all(ctx)) {
+    JS_FreeContext(ctx);
+    return NULL;
+  }
+  return ctx;
+}
 
-QJS_API void qjs_free_context(JSContext *ctx) { JS_FreeContext(ctx); }
+QJS_API void qjs_free_context(JSContext *ctx) {
+  if (!ctx) return;
+  /* 兜底回收回调表与 in-flight pending promise 引用（Dart dispose 通常已
+   * 显式调用 qjs_clear_callbacks；重复调用是幂等的）。 */
+  qjs_clear_callbacks(ctx);
+  JS_FreeContext(ctx);
+}
 
 QJS_API void qjs_set_memory_limit(JSRuntime *rt, size_t limit) {
   JS_SetMemoryLimit(rt, (size_t)limit);
@@ -309,6 +332,32 @@ QJS_API void qjs_run_gc(JSRuntime *rt) { JS_RunGC(rt); }
 /* flags: quickjs 的 JS_EVAL_* 原样透传。返回 0 成功（out 有效），-1 异常 */
 QJS_API int32_t qjs_eval(JSContext *ctx, const char *script, int32_t len,
                          const char *filename, int32_t flags, JSValue *out) {
+  /* turbo 的 JS_GetImportMeta 不再自动填充 url/main（原引擎在
+   * JS_GetImportMeta 首次创建时按模块名补齐）。模块求值改走
+   * compile-only → resolve → js_module_set_import_meta → eval，
+   * 保持 import.meta.url 与旧引擎行为一致。 */
+  if ((flags & JS_EVAL_TYPE_MASK) == JS_EVAL_TYPE_MODULE &&
+      !(flags & JS_EVAL_FLAG_COMPILE_ONLY)) {
+    JSValue func = JS_Eval(ctx, script, (size_t)len, filename,
+                           (int)(flags | JS_EVAL_FLAG_COMPILE_ONLY));
+    if (JS_IsException(func)) {
+      *out = func;
+      return -1;
+    }
+    if (JS_ResolveModule(ctx, func) < 0) {
+      JS_FreeValue(ctx, func);
+      *out = JS_EXCEPTION;
+      return -1;
+    }
+    if (js_module_set_import_meta(ctx, func, 0, 0, filename) < 0) {
+      JS_FreeValue(ctx, func);
+      *out = JS_EXCEPTION;
+      return -1;
+    }
+    JSValue v = JS_EvalFunction(ctx, func);
+    *out = v;
+    return JS_IsException(v) ? -1 : 0;
+  }
   JSValue v = JS_Eval(ctx, script, (size_t)len, filename, (int)flags);
   *out = v;
   return JS_IsException(v) ? -1 : 0;
@@ -325,12 +374,14 @@ QJS_API int32_t qjs_compile(JSContext *ctx, const char *source, int32_t len,
     return -1;
   }
   size_t size = 0;
-  uint8_t *buf = JS_WriteObject(ctx, &size, v, JS_WRITE_OBJ_BYTECODE);
+  /* turbo QBC v2 lazy bytecode：函数按需物化，冷启动更快、常驻堆更小；
+   * 读取侧 JS_ReadObject(..., JS_READ_OBJ_BYTECODE) 透明兼容 legacy 与 QBC v2。 */
+  uint8_t *buf = qjs_turbo_write_bytecode(ctx, &size, v, 0);
   JS_FreeValue(ctx, v);
   if (!buf) {
     return -1;
   }
-  /* JS_WriteObject 用 js_malloc 分配，必须用 js_free 归还；
+  /* QJS_WriteLazyBytecode 用 js_malloc 分配，必须用 js_free 归还；
    * 而调用方（Dart/FFI）只能用 free。这里拷贝到 malloc 缓冲，
    * js 缓冲立即归还，避免 allocator 不匹配造成堆损坏。 */
   uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
@@ -359,7 +410,11 @@ QJS_API int32_t qjs_eval_bytecode(JSContext *ctx, const uint8_t *buf,
       *out = JS_EXCEPTION;
       return -1;
     }
-    js_module_set_import_meta(ctx, func, 0, 0, NULL);
+    if (js_module_set_import_meta(ctx, func, 0, 0, NULL) < 0) {
+      JS_FreeValue(ctx, func);
+      *out = JS_EXCEPTION;
+      return -1;
+    }
   }
   JSValue val = JS_EvalFunction(ctx, func);
   *out = val;
@@ -384,8 +439,8 @@ static int has_json_suffix(const char *name) {
 /* JSON 模块：初始化时把私有值导出为 default */
 static int json_module_init(JSContext *ctx, JSModuleDef *m) {
   JSValue val = JS_GetModulePrivateValue(ctx, m);
-  JS_SetModuleExport(ctx, m, "default", val);
-  return 0;
+  /* JS_SetModuleExport 消费 val，失败返回 -1 */
+  return JS_SetModuleExport(ctx, m, "default", val);
 }
 
 static JSModuleDef *create_json_module(JSContext *ctx, const char *module_name,
@@ -410,12 +465,23 @@ static int js_module_test_json(JSContext *ctx, JSValueConst attributes) {
   if (JS_IsUndefined(attributes))
     return 0;
   str = JS_GetPropertyStr(ctx, attributes, "type");
-  if (!JS_IsString(str))
+  if (!JS_IsString(str)) {
+    JS_FreeValue(ctx, str);
+    if (JS_HasException(ctx)) {
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+    }
     return 0;
+  }
   cstr = JS_ToCStringLen(ctx, &len, str);
   JS_FreeValue(ctx, str);
-  if (!cstr)
+  if (!cstr) {
+    if (JS_HasException(ctx)) {
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+    }
     return 0;
+  }
   if (len == 4 && !memcmp(cstr, "json", len))
     res = 1;
   else if (len == 5 && !memcmp(cstr, "json5", len))
@@ -493,7 +559,10 @@ static JSModuleDef *module_loader_trampoline(JSContext *ctx,
         JS_FreeValue(ctx, obj);
         return NULL;
       }
-      js_module_set_import_meta(ctx, obj, 0, 0, module_name);
+      if (js_module_set_import_meta(ctx, obj, 0, 0, module_name) < 0) {
+        JS_FreeValue(ctx, obj);
+        return NULL;
+      }
       m = JS_VALUE_GET_PTR(obj);
       JS_FreeValue(ctx, obj);
     }
@@ -534,9 +603,14 @@ static JSModuleDef *module_loader_trampoline(JSContext *ctx,
       free(buf);
       if (JS_IsException(func_val))
         return NULL;
+      /* turbo 不在 JS_GetImportMeta 自动补 url/main，需在 loader 内显式填充
+       * （与 quickjs-libc 的 js_module_loader 行为一致）。 */
+      if (js_module_set_import_meta(ctx, func_val, 0, 0, module_name) < 0) {
+        JS_FreeValue(ctx, func_val);
+        return NULL;
+      }
       /* compile-only 的 module value 的 ptr 即 JSModuleDef，
-       * 引用由引擎持有；不在 loader 内 ResolveModule/import_meta
-       * （与 Java 版一致，由引擎在实例化阶段处理）。 */
+       * 引用由引擎持有；ResolveModule 由引擎在实例化阶段处理。 */
       m = JS_VALUE_GET_PTR(func_val);
       JS_FreeValue(ctx, func_val);
     }
@@ -559,10 +633,17 @@ static char *normalize_trampoline(JSContext *ctx, const char *base_name,
      * 这里拷贝到 js_malloc 分配的缓冲区再交给引擎，
      * Dart 侧的 malloc 缓冲区由本层用 free 归还，归属清晰。 */
     char *ret = (char *)js_malloc(ctx, strlen(out) + 1);
-    if (!ret) { free(out); return NULL; }
+    if (!ret) {
+      free(out);
+      JS_ThrowOutOfMemory(ctx);
+      return NULL;
+    }
     strcpy(ret, out);
     free(out);
     return ret;
+  }
+  if (out) {
+    free(out);
   }
   return NULL;
 }
@@ -603,7 +684,7 @@ QJS_API void qjs_make_int32(JSContext *ctx, JSValue *out, int32_t n) {
   *out = JS_NewInt32(ctx, n);
 }
 QJS_API void qjs_make_float64(JSContext *ctx, JSValue *out, double d) {
-  *out = __JS_NewFloat64(ctx, d);
+  *out = JS_NewFloat64(ctx, d);
 }
 
 QJS_API int32_t qjs_get_tag(JSValue *v) { return (int32_t)JS_VALUE_GET_TAG(*v); }
@@ -632,25 +713,33 @@ QJS_API int32_t qjs_to_cstring(JSContext *ctx, JSValue *v, char **out,
     /* 隔离测试实证：C API 对原始 symbol 的属性访问会自动装箱，直接取
      * Symbol.prototype 的 description getter 即可，无需 JS_ToObject。 */
     JSValue desc = JS_GetPropertyStr(ctx, *v, "description");
-    if (JS_IsException(desc) || JS_IsUndefined(desc)) {
-      JS_FreeValue(ctx, desc);
+    if (JS_IsException(desc)) {
       return -1;
     }
-    const char *d = JS_ToCStringLen(ctx, &len, desc);
-    JS_FreeValue(ctx, desc);
-    if (!d) return -1;
+    const char *d = NULL;
+    if (!JS_IsUndefined(desc) && !JS_IsNull(desc)) {
+      d = JS_ToCStringLen(ctx, &len, desc);
+      if (!d) {
+        JS_FreeValue(ctx, desc);
+        return -1;
+      }
+    } else {
+      len = 0;
+    }
     const char *pre = "Symbol(";
     size_t pl = strlen(pre);
     char *copy = (char *)malloc(pl + len + 2);
     if (!copy) {
-      JS_FreeCString(ctx, d);
+      if (d) JS_FreeCString(ctx, d);
+      JS_FreeValue(ctx, desc);
       return -1;
     }
     memcpy(copy, pre, pl);
-    memcpy(copy + pl, d, len);
+    if (len > 0) memcpy(copy + pl, d, len);
     copy[pl + len] = ')';
     copy[pl + len + 1] = 0;
-    JS_FreeCString(ctx, d);
+    if (d) JS_FreeCString(ctx, d);
+    JS_FreeValue(ctx, desc);
     *out = copy;
     *out_len = (int32_t)(pl + len + 1);
     return 0;
@@ -749,14 +838,8 @@ QJS_API int32_t qjs_set_prop_u32(JSContext *ctx, JSValue *obj, uint32_t idx,
 
 QJS_API int32_t qjs_array_length(JSContext *ctx, JSValue *obj,
                                  uint32_t *out) {
-  JSValue len_val = JS_GetPropertyStr(ctx, *obj, "length");
-  if (JS_IsException(len_val)) return -1;
-  int32_t n = 0;
-  int rc = JS_ToInt32(ctx, &n, len_val);
-  JS_FreeValue(ctx, len_val);
-  if (rc < 0 || n < 0) return -1;
-  *out = (uint32_t)n;
-  return 0;
+  /* turbo JS_GetLength：数组走内置长度槽，避免 atom 查找/属性读取 */
+  return qjs_get_length_u32(ctx, *obj, out);
 }
 
 /* 枚举自有可枚举属性名。names 为 malloc 数组，每项是 malloc 字符串 */
@@ -800,11 +883,13 @@ QJS_API int32_t qjs_call(JSContext *ctx, JSValue *func, JSValue *this_obj,
 
 /* ---------- 宿主函数注册 ---------- */
 
-static JSValue host_trampoline(JSContext *ctx, JSValueConst this_val,
-                               int argc, JSValueConst *argv, int magic,
-                               JSValue *func_data) {
+/* turbo C closure 直连：相比 JS_NewCFunctionData 少一层 func_data 记录/数组，
+ * 宿主函数（req/pdfh 等）高频调用时降低进入/返回开销。 */
+static JSValue host_closure(JSContext *ctx, JSValueConst this_val,
+                            int argc, JSValueConst *argv, int magic,
+                            void *opaque) {
   (void)this_val;
-  (void)func_data;
+  (void)opaque;
   JSValue ret = JS_UNDEFINED;
   QjsCallbacks *cb = callbacks_of(ctx);
   if (cb && cb->host_call) {
@@ -816,8 +901,8 @@ static JSValue host_trampoline(JSContext *ctx, JSValueConst this_val,
 /* 创建一个由 Dart 实现的函数值（out 有效，Dart 负责 move/free） */
 QJS_API int32_t qjs_new_host_function(JSContext *ctx, int32_t function_id,
                                       JSValue *out) {
-  *out = JS_NewCFunctionData(ctx, host_trampoline, 0, (int)function_id, 0,
-                             NULL);
+  *out = JS_NewCClosure(ctx, host_closure, NULL, NULL, 0,
+                        (int)function_id, NULL);
   return JS_IsException(*out) ? -1 : 0;
 }
 
@@ -874,23 +959,32 @@ QJS_API void *qjs_alloc_buffer(int32_t size) {
 
 /* JS IsArray 精确判定（引擎内置语义，非 length 属性猜测） */
 QJS_API int32_t qjs_is_array(JSContext *ctx, JSValue *v) {
-  return JS_IsArray(ctx, *v) ? 1 : 0;
+  return JS_IsArray(*v) ? 1 : 0;
 }
 
 /* JS -> Dart：TypedArray / ArrayBuffer 取字节副本。
  * out 为 malloc 分配，调用方用 qjs_free_buffer 释放。
- * 返回 0 成功；-1 非二进制值或出错（内部已清理 pending exception）。 */
+ * 返回 0 成功；-1 非二进制值或出错（内部已清理 pending exception）。
+ * Dart 转换对每个 object 都会探测本函数：先做 O(1) class/type 判定，
+ * 避免在普通对象上调用 JS_GetUint8Array/JS_GetArrayBuffer 抛异常再清理。 */
 QJS_API int32_t qjs_get_bytes(JSContext *ctx, JSValue *v, uint8_t **out,
                               int32_t *out_len) {
   size_t size = 0;
-  uint8_t *buf = JS_GetUint8Array(ctx, &size, *v);
-  if (!buf) {
+  uint8_t *buf = NULL;
+  int ttype = JS_GetTypedArrayType(*v);
+  if (ttype == JS_TYPED_ARRAY_UINT8 || ttype == JS_TYPED_ARRAY_UINT8C) {
+    buf = JS_GetUint8Array(ctx, &size, *v);
+  } else if (ttype < 0 &&
+             (JS_IsArrayBuffer(*v) ||
+              qjs_is_shared_array_buffer(ctx, *v))) {
     buf = JS_GetArrayBuffer(ctx, &size, *v);
-    if (!buf) {
+  }
+  if (!buf) {
+    if (JS_HasException(ctx)) {
       JSValue exc = JS_GetException(ctx);
       JS_FreeValue(ctx, exc);
-      return -1;
     }
+    return -1;
   }
   uint8_t *copy = (uint8_t *)malloc(size ? size : 1);
   if (!copy) return -1;
@@ -926,6 +1020,9 @@ QJS_API int32_t qjs_get_exception_details(JSContext *ctx, char **out_name,
   *out_name = NULL;
   *out_message = NULL;
   *out_stack = NULL;
+  /* 无 pending 异常时 JS_GetException 会返回 JS_UNINITIALIZED（非对象），
+   * 后续按对象读取属性会崩溃——先判定再消费。 */
+  if (!JS_HasException(ctx)) return 0;
   JSValue exc = JS_GetException(ctx);
   if (JS_IsNull(exc) || JS_IsUndefined(exc)) {
     JS_FreeValue(ctx, exc);
@@ -937,8 +1034,10 @@ QJS_API int32_t qjs_get_exception_details(JSContext *ctx, char **out_name,
   for (int i = 0; i < 3; i++) {
     JSValue fv = JS_GetPropertyStr(ctx, exc, fields[i]);
     if (JS_IsException(fv)) {
-      JSValue pending = JS_GetException(ctx);
-      JS_FreeValue(ctx, pending);
+      if (JS_HasException(ctx)) {
+        JSValue pending = JS_GetException(ctx);
+        JS_FreeValue(ctx, pending);
+      }
       continue;
     }
     if (JS_IsUndefined(fv)) {
@@ -948,8 +1047,10 @@ QJS_API int32_t qjs_get_exception_details(JSContext *ctx, char **out_name,
     int32_t len = 0;
     char *s = NULL;
     if (qjs_to_cstring(ctx, &fv, &s, &len) != 0) {
-      JSValue pending = JS_GetException(ctx);
-      JS_FreeValue(ctx, pending);
+      if (JS_HasException(ctx)) {
+        JSValue pending = JS_GetException(ctx);
+        JS_FreeValue(ctx, pending);
+      }
     } else if (s && *s) {
       *outs[i] = s;
     } else {
@@ -964,8 +1065,10 @@ QJS_API int32_t qjs_get_exception_details(JSContext *ctx, char **out_name,
     if (qjs_to_cstring(ctx, &exc, &s, &len) == 0 && s && *s) {
       *out_message = s;
     } else {
-      JSValue pending = JS_GetException(ctx);
-      JS_FreeValue(ctx, pending);
+      if (JS_HasException(ctx)) {
+        JSValue pending = JS_GetException(ctx);
+        JS_FreeValue(ctx, pending);
+      }
       free(s);
     }
   }
@@ -1004,33 +1107,54 @@ QJS_API int32_t qjs_new_date(JSContext *ctx, double epoch_ms, JSValue *out) {
   return JS_IsException(*out) ? -1 : 0;
 }
 
-/* Date 读取：借道 getTime()（快照语义，返回自 epoch 毫秒；Invalid Date 为 NaN）。
- * 非 Date 对象返回 -1。不碰引擎内部表示，兼容内核差异。 */
+/* Date 读取：turbo JS_IsDate O(1) 类判定 + QJS_GetDateValue 直读内部槽。
+ * Dart 侧对每个对象都会探测 Date，这里不再做 getTime 属性查找/JS_Call，
+ * 也不受用户覆写 Date.prototype.getTime 影响。非 Date 返回 -1（不设异常）。 */
 QJS_API int32_t qjs_get_date_ms(JSContext *ctx, JSValue *v, double *out) {
-  JSValue get_time = JS_GetPropertyStr(ctx, *v, "getTime");
-  if (JS_IsException(get_time)) return -1;
-  if (!JS_IsFunction(ctx, get_time)) {
-    JS_FreeValue(ctx, get_time);
-    return -1;
-  }
-  JSValue ms = JS_Call(ctx, get_time, *v, 0, NULL);
-  JS_FreeValue(ctx, get_time);
-  if (JS_IsException(ms)) return -1;
-  int rc = JS_ToFloat64(ctx, out, ms);
-  JS_FreeValue(ctx, ms);
-  return rc < 0 ? -1 : 0;
+  return qjs_get_date_ms_fast(ctx, *v, out) == 0 ? 0 : -1;
 }
 
 /* 借道全局 BigInt(str) 构造任意精度整数（十进制文本入参）。
- * 非法文本走 JS 异常路径返回 -1。 */
+ * 非法文本走 JS 异常路径返回 -1。
+ * 性能快路径：十进制文本落在 int64 范围时直接 JS_NewBigInt64，
+ * 避免每次大整数转换都做全局 BigInt 查找 + JS_Call。 */
 QJS_API int32_t qjs_new_bigint(JSContext *ctx, const char *dec, int32_t len,
                                JSValue *out) {
+  if (dec && len > 0) {
+    int64_t v = 0;
+    int i = 0;
+    int neg = 0;
+    if (dec[0] == '-' || dec[0] == '+') {
+      neg = (dec[0] == '-');
+      i = 1;
+    }
+    int ok = (i < len);
+    for (; i < len && ok; i++) {
+      char c = dec[i];
+      if (c < '0' || c > '9') {
+        ok = 0;
+        break;
+      }
+      int digit = c - '0';
+      if (v > (INT64_MAX - digit) / 10) {
+        ok = 0;
+        break;
+      }
+      v = v * 10 + digit;
+    }
+    if (ok) {
+      if (neg) v = -v;
+      *out = JS_NewBigInt64(ctx, v);
+      return JS_IsException(*out) ? -1 : 0;
+    }
+  }
   JSValue global = JS_GetGlobalObject(ctx);
   JSValue ctor = JS_GetPropertyStr(ctx, global, "BigInt");
   JS_FreeValue(ctx, global);
   if (JS_IsException(ctor)) return -1;
   if (!JS_IsFunction(ctx, ctor)) {
     JS_FreeValue(ctx, ctor);
+    JS_ThrowTypeError(ctx, "BigInt constructor is not available");
     return -1;
   }
   JSValue arg = JS_NewStringLen(ctx, dec, (size_t)len);
@@ -1101,10 +1225,18 @@ QJS_API int32_t qjs_settle_pending(JSContext *ctx, int32_t id, int32_t ok,
   JS_FreeValue(ctx, p->reject);
   free(p);
   if (JS_IsException(r)) {
-    /* resolve 调用自身不该抛；万一（代理包装等）清残留防串场 */
-    JSValue exc = JS_GetException(ctx);
-    JS_FreeValue(ctx, exc);
+    /* resolve 调用自身不该抛；万一（代理包装等）清残留防串场。
+     * 返回 -1 时调用方（Dart）负责释放 value 引用。 */
+    if (JS_HasException(ctx)) {
+      JSValue exc = JS_GetException(ctx);
+      JS_FreeValue(ctx, exc);
+    }
     return -1;
   }
+  /* 成功路径：JS_Call 不会消费 argv 引用，这里按契约归还 value
+   * （Dart 侧成功分支只 freeSlot 不再 freeValue，不归还即每次异步
+   * settle 泄漏一个 JSValue 引用计数）。 */
+  JS_FreeValue(ctx, *value);
+  *value = JS_UNDEFINED;
   return 0;
 }
