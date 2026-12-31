@@ -75,7 +75,7 @@ typedef struct M3TableInfo {
 
 typedef struct M3Table {
   M3TableInfo info;
-  IM3Module mod;
+  IM3Module mod;  /* 链接模块链表头（可能多个实例共享同一导入表） */
   IM3Function* funcs;
 } M3Table;
 
@@ -127,6 +127,8 @@ typedef struct M3Module {
   IM3Function* extraTableElems[3];
   IM3Table table;
   IM3ImportInfo tableImportInfo;
+  /* 同一导入表可被多个实例（模块）链接：链表next，见 m3_LinkTable */
+  struct M3Module* table_link_next;
 
   // memory instance
   M3MemoryInfo memoryInfo;

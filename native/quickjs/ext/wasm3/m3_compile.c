@@ -2431,7 +2431,9 @@ static M3Result Compile_TableInit(IM3Compilation o, m3opcode_t i_opcode) {
    * first, the table index second (text syntax is the reverse). */
   _(ReadLEB_u32(&elemIdx, &o->wasm, o->wasmEnd));
   _(ReadLEB_u32(&tableIdx, &o->wasm, o->wasmEnd));
-  _throwif("table index out of range", tableIdx >= o->module->numTables);
+  /* table index 0 恒合法（可指向导入表 tableInfo，numTables 只计本地表） */
+  _throwif("table index out of range",
+           tableIdx != 0 && tableIdx >= o->module->numTables);
   _throwif(m3Err_wasmMalformed, elemIdx >= o->module->numElementSegments);
 
   _(SpillTopToSlots(o, 3));
@@ -3294,7 +3296,6 @@ M3Result CompileFunction(IM3Function io_function) {
     }
   }
 _catch:
-
   ReleaseCompilationCodePage(o);
 
   return result;

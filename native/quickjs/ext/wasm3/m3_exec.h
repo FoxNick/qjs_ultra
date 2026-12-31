@@ -639,7 +639,8 @@ d_m3Op(CallIndirect) {
   m3ret_t r = m3Err_none;
 
   M3TableInfo *ti = tableIdx == 0
-                        ? &module->tableInfo
+                        ? (module->table ? &module->table->info
+                                         : &module->tableInfo)
                         : (tableIdx < module->numTables
                                ? &module->extraTableInfo[tableIdx - 1]
                                : NULL);
@@ -1806,7 +1807,8 @@ d_m3Op(TblInit) {
   u32 s = slot(u32);
   u32 d = slot(u32);
   M3TableInfo *ti = tableIdx == 0
-                        ? &module->tableInfo
+                        ? (module->table ? &module->table->info
+                                         : &module->tableInfo)
                         : (tableIdx < module->numTables
                                ? &module->extraTableInfo[tableIdx - 1]
                                : NULL);
@@ -1859,12 +1861,15 @@ d_m3Op(TblGrow) {
   u32 tableIdx = immediate(u32);
   u32 delta = slot(u32);
   u64 initRef = slot(u64);
-  if (M3_UNLIKELY(tableIdx >= module->numTables)) {
+  /* index 0 恒合法（可指向导入表；numTables 只计本地表） */
+  if (M3_UNLIKELY(tableIdx != 0 && tableIdx >= module->numTables)) {
     _r0 = (m3reg_t)-1;
     nextOp();
   }
+  /* 链接表（导入/导出）的实际尺寸以 M3Table.info 为权威 */
   M3TableInfo *ti = tableIdx == 0
-                        ? &module->tableInfo
+                        ? (module->table ? &module->table->info
+                                         : &module->tableInfo)
                         : &module->extraTableInfo[tableIdx - 1];
   IM3Function **elemsSlot = tableIdx == 0
                                 ? &module->tableElems
@@ -1885,8 +1890,18 @@ d_m3Op(TblGrow) {
   *elemsSlot = newElems;
   if (table) {
     table->funcs = newElems;
-    table->info.curSize = newSize;
+    /* realloc 换了数组地址：所有链接模块的 tableElems 必须同步指向
+     * 新数组，否则其它模块的视图悬空（UAF）。与 m3_GrowTable 对齐。
+     * 2026-12-31 修复 */
+    IM3Module linked = table->mod;
+    while (linked) {
+      linked->tableElems = newElems;
+      linked->tableInfo.curSize = newSize;
+      linked = linked->table_link_next;
+    }
   }
+  /* 本地表（table==NULL 时 ti 即 module 自身 tableInfo/extraTableInfo）与
+   * 链接表 owner 的 M3Table.info 都在这里收敛 */
   ti->curSize = newSize;
   IM3Function fillFunc = (IM3Function)(uintptr_t)initRef;
   for (u32 i = oldSize; i < newSize; ++i) newElems[i] = fillFunc;
@@ -1901,7 +1916,8 @@ d_m3Op(TblFill) {
   u64 ref = slot(u64);
   u32 i = slot(u32);
   M3TableInfo *ti = tableIdx == 0
-                        ? &module->tableInfo
+                        ? (module->table ? &module->table->info
+                                         : &module->tableInfo)
                         : (tableIdx < module->numTables
                                ? &module->extraTableInfo[tableIdx - 1]
                                : NULL);
@@ -1925,10 +1941,15 @@ d_m3Op(TblCopy) {
   u32 n = slot(u32);
   u32 s = slot(u32);
   u32 d = slot(u32);
-  M3TableInfo *dti = dstIdx == 0 ? &module->tableInfo
-                     : (dstIdx < module->numTables ? &module->extraTableInfo[dstIdx - 1] : NULL);
-  M3TableInfo *sti = srcIdx == 0 ? &module->tableInfo
-                     : (srcIdx < module->numTables ? &module->extraTableInfo[srcIdx - 1] : NULL);
+  /* index 0 恒合法：链接表尺寸以 M3Table.info 为权威 */
+  M3TableInfo *dti = dstIdx == 0
+                         ? (module->table ? &module->table->info
+                                          : &module->tableInfo)
+                         : (dstIdx < module->numTables ? &module->extraTableInfo[dstIdx - 1] : NULL);
+  M3TableInfo *sti = srcIdx == 0
+                         ? (module->table ? &module->table->info
+                                          : &module->tableInfo)
+                         : (srcIdx < module->numTables ? &module->extraTableInfo[srcIdx - 1] : NULL);
   IM3Function *de = dstIdx == 0 ? module->tableElems
                     : (dstIdx < module->numTables ? module->extraTableElems[dstIdx - 1] : NULL);
   IM3Function *se = srcIdx == 0 ? module->tableElems

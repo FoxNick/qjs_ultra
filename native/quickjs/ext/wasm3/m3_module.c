@@ -32,17 +32,43 @@ void m3_FreeModule(IM3Module i_module) {
   m3_Free(i_module->dataSegments);
   // <Primjs begin>
   if (i_module->table) {
-    // Detach the imported table.
-    i_module->table->mod = NULL;
-    i_module->table->info.tableName = NULL;
+    /* 从共享导入表的链接链表中摘除自己（可能多个实例共享同一表）。
+     * 原实现无条件 table->mod = NULL，会把其它仍存活的链接模块的
+     * grow 同步一起破坏。 */
+    IM3Table t = i_module->table;
+    if (t->mod == i_module) {
+      t->mod = i_module->table_link_next;
+    } else {
+      IM3Module prev = t->mod;
+      while (prev && prev->table_link_next != i_module)
+        prev = prev->table_link_next;
+      if (prev) prev->table_link_next = i_module->table_link_next;
+    }
+    i_module->table_link_next = NULL;
+    i_module->table = NULL;
+    i_module->tableElems = NULL;
+    t->info.tableName = NULL;
   } else {
     // If a table is detached or no table exported/imported
     // at all, table elements array is released here.
     m3_Free(i_module->tableElems);
-    for (u32 t = 1; t < i_module->numTables; ++t) m3_Free(i_module->extraTableElems[t - 1]);
   }
+  /* 本地多表数组在任何分支都要释放——2026-12-31 修复：原实现仅在上面的
+   * else 分支释放，table 0 为导入/导出表时本地表 1..n 的数组泄漏。 */
+  for (u32 t = 1; t < i_module->numTables; ++t)
+    m3_Free(i_module->extraTableElems[t - 1]);
   // Always release tableImportInfo & tableName.
-  m3_Free(i_module->tableImportInfo);
+  /* 2026-12-31 修复：tableImportInfo/memoryImportInfo 内部的
+   * moduleUtf8/fieldUtf8 此前从未释放（每次解析含表/内存导入的模块
+   * 泄漏两段字符串），改用 FreeImportInfo 统一释放。 */
+  if (i_module->tableImportInfo) {
+    FreeImportInfo(i_module->tableImportInfo);
+    m3_Free(i_module->tableImportInfo);
+  }
+  if (i_module->memoryImportInfo) {
+    FreeImportInfo(i_module->memoryImportInfo);
+    m3_Free(i_module->memoryImportInfo);
+  }
   m3_Free(i_module->tableInfo.tableName);
 
   for (u32 i = 0; i < i_module->numPassiveElems; ++i)
@@ -69,7 +95,7 @@ void m3_FreeModule(IM3Module i_module) {
   i_module->memoryNames = NULL;
   i_module->memoryNameCount = 0;
 
-  m3_Free(i_module->memoryImportInfo);
+  /* memoryImportInfo 已在上方与字符串一并释放（2026-12-31 修复） */
 
   M3ExportedFunction* target = i_module->exportedFuncs;
   M3ExportedFunction* temp = NULL;

@@ -10,18 +10,62 @@
  *
  * wasm3 把 funcref/externref 表示为不透明的 64 位 m3ref_t。为了在 JS ↔ Wasm
  * 之间双向直通且不让 JS 值被 GC 回收成悬空引用，按 JSContext 维护一个 GC
- * 根池：externref 句柄映射到 Dup 持有的 JSValue，funcref 则把 IM3Function*
- * 映射到其所属实例对象（保证模块生命周期覆盖函数指针）。池对象作为全局对象
- * 的隐藏不可枚举属性挂载，由 QuickJS GC mark/finalizer 统一管理。 */
+ * 根池：externref 句柄映射到 Dup 持有的 JSValue（JS 值存放在 wasm 侧表/
+ * 全局中，必须由池保活）。funcref 条目则只做 fn→owner 的**弱记录**：
+ * fn_owners 存裸 JSValue 不持引用——原实现 Dup owner 会把每个 Instance
+ * 永久钉死在全局池上（实例永不回收，业务侧表现为内存单调增长）；改为
+ * 实例 finalizer 主动清条目 + 新实例注册时刷新（地址复用自愈），见
+ * qjs_wasm_ref_pool_prune_module。池对象作为全局对象的隐藏不可枚举属性
+ * 挂载，由 QuickJS GC mark/finalizer 统一管理。 */
 typedef struct {
     m3ref_t next_handle;       /* 从 1 递增；0 保留为 nullref */
     m3ref_t *ext_handles;
     JSValue *ext_values;
     uint32_t ext_len, ext_cap;
     IM3Function *fn_funcs;
-    JSValue *fn_owners;
+    IM3Module *fn_modules;     /* fn 所属模块（function->module 编译前为 NULL，不能依赖） */
+    JSValue *fn_owners;        /* 裸 JSValue，弱记录，不持引用 */
     uint32_t fn_len, fn_cap;
 } qjs_wasm_ref_pool_t;
+
+/* fn 池按 runtime 定位（finalizer 无 ctx）：每 runtime 一个池，固定槽位 */
+#define QJS_WASM_REF_POOL_SLOTS 4
+static struct {
+    JSRuntime *rt;
+    qjs_wasm_ref_pool_t *pool;
+} qjs_wasm_ref_pool_registry[QJS_WASM_REF_POOL_SLOTS];
+
+static void qjs_wasm_ref_pool_registry_set(JSRuntime *rt, qjs_wasm_ref_pool_t *p)
+{
+    for (int i = 0; i < QJS_WASM_REF_POOL_SLOTS; i++) {
+        if (!qjs_wasm_ref_pool_registry[i].pool) {
+            qjs_wasm_ref_pool_registry[i].rt = rt;
+            qjs_wasm_ref_pool_registry[i].pool = p;
+            return;
+        }
+    }
+}
+
+static void qjs_wasm_ref_pool_registry_clear(JSRuntime *rt, qjs_wasm_ref_pool_t *p)
+{
+    for (int i = 0; i < QJS_WASM_REF_POOL_SLOTS; i++) {
+        if (qjs_wasm_ref_pool_registry[i].pool == p &&
+            qjs_wasm_ref_pool_registry[i].rt == rt) {
+            qjs_wasm_ref_pool_registry[i].rt = NULL;
+            qjs_wasm_ref_pool_registry[i].pool = NULL;
+        }
+    }
+}
+
+static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_registry_get(JSRuntime *rt)
+{
+    for (int i = 0; i < QJS_WASM_REF_POOL_SLOTS; i++) {
+        if (qjs_wasm_ref_pool_registry[i].pool &&
+            qjs_wasm_ref_pool_registry[i].rt == rt)
+            return qjs_wasm_ref_pool_registry[i].pool;
+    }
+    return NULL;
+}
 
 /* 引擎级 wasm3 环境（按 runtime 映射持有，qjs_ext_install_all 创建、
  * runtime finalizer 销毁）。含懒创建兜底：正常路径下安装时即已创建。 */
@@ -37,7 +81,8 @@ static IM3Environment qjs_wasm_env(JSContext *ctx)
 }
 
 static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx);
-static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn, JSValueConst owner);
+static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn,
+                                     IM3Module module, JSValueConst owner);
 
 #define JSRT_Debug(...) ((void) 0)
 
@@ -113,7 +158,9 @@ static const char *qjs_wasm_type_name(M3ValueType type)
 }
 
 /* --- Helper macros --- */
+#ifndef countof
 #define countof(arr) (sizeof(arr) / sizeof((arr)[0]))
+#endif
 
 #define qjs_def_func(proto, name, fn, argc) \
   JS_SetPropertyStr(ctx, proto, name, JS_NewCFunction(ctx, fn, name, argc))
@@ -143,6 +190,8 @@ static int qjs_wasm_externref_intern(JSContext *ctx, JSValueConst val, m3ref_t *
 static JSValue qjs_wasm_externref_lookup(JSContext *ctx, m3ref_t ref);
 static int qjs_wasm_funcref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out);
 static JSValue qjs_wasm_funcref_lookup(JSContext *ctx, m3ref_t ref);
+/* 实例结构定义在后面：前向声明，从导出函数包装的 instance 引用取模块 */
+static IM3Module qjs_wasm_instance_module_from(JSContext *ctx, JSValueConst inst_val);
 
 static int nx__wasm_towebassemblyvalue(JSContext *ctx, JSValueConst val, M3ValueType type, void *stack)
 {
@@ -587,13 +636,13 @@ static void finalizer_wasm_ref_pool(JSRuntime *rt, JSValue val)
         }
         js_free_rt(rt, p->ext_handles);
         js_free_rt(rt, p->ext_values);
-        for (uint32_t i = 0; i < p->fn_len; i++) {
-            JS_FreeValueRT(rt, p->fn_owners[i]);
-        }
+        /* fn_owners 为弱记录（不持引用），只释放数组本身 */
         js_free_rt(rt, p->fn_funcs);
+        js_free_rt(rt, p->fn_modules);
         js_free_rt(rt, p->fn_owners);
         js_free_rt(rt, p);
         JS_SetOpaque(val, NULL);
+        qjs_wasm_ref_pool_registry_clear(rt, p);
     }
 }
 
@@ -604,9 +653,8 @@ static void gc_mark_wasm_ref_pool(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
     for (uint32_t i = 0; i < p->ext_len; i++) {
         JS_MarkValue(rt, p->ext_values[i], mark_func);
     }
-    for (uint32_t i = 0; i < p->fn_len; i++) {
-        JS_MarkValue(rt, p->fn_owners[i], mark_func);
-    }
+    /* fn_owners 为弱记录，不 mark——实例的存活由其真实引用方
+     * （导出函数包装/表 owner/绑定全局）保证。 */
 }
 
 static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx)
@@ -638,6 +686,7 @@ static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx)
     qjs_wasm_ref_pool_t *p = js_mallocz(ctx, sizeof(*p));
     if (!p) { JS_ThrowOutOfMemory(ctx); JS_FreeValue(ctx, obj); return NULL; }
     p->next_handle = 1;
+    qjs_wasm_ref_pool_registry_set(JS_GetRuntime(ctx), p);
 
     obj = JS_NewObjectClass(ctx, js_wasm_ref_pool_class_id);
     if (JS_IsException(obj)) { js_free(ctx, p); return NULL; }
@@ -718,28 +767,58 @@ static JSValue qjs_wasm_externref_lookup(JSContext *ctx, m3ref_t ref)
     return JS_NULL;
 }
 
-static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn, JSValueConst owner)
+static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn,
+                                     IM3Module module, JSValueConst owner)
 {
     if (!fn) return 0;
     qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_get(ctx);
     if (!p) return -1;
+    /* fn 指针在实例释放后可被新实例的模块复用（同地址）：命中已有条目
+     * 时必须刷新 module/owner，避免沿用已死实例的裸 JSValue 记录。 */
     for (uint32_t i = 0; i < p->fn_len; i++) {
-        if (p->fn_funcs[i] == fn) return 0;
+        if (p->fn_funcs[i] == fn) {
+            p->fn_modules[i] = module;
+            p->fn_owners[i] = owner;
+            return 0;
+        }
     }
     if (p->fn_len == p->fn_cap) {
         uint32_t ncap = p->fn_cap ? p->fn_cap * 2 : 16;
         IM3Function *nf = js_realloc(ctx, p->fn_funcs, (size_t)ncap * sizeof(IM3Function));
         if (!nf) { JS_ThrowOutOfMemory(ctx); return -1; }
         p->fn_funcs = nf;
+        IM3Module *nm = js_realloc(ctx, p->fn_modules, (size_t)ncap * sizeof(IM3Module));
+        if (!nm) { JS_ThrowOutOfMemory(ctx); return -1; }
+        p->fn_modules = nm;
         JSValue *no = js_realloc(ctx, p->fn_owners, (size_t)ncap * sizeof(JSValue));
         if (!no) { JS_ThrowOutOfMemory(ctx); return -1; }
         p->fn_owners = no;
         p->fn_cap = ncap;
     }
     p->fn_funcs[p->fn_len] = fn;
-    p->fn_owners[p->fn_len] = JS_DupValue(ctx, owner);
+    p->fn_modules[p->fn_len] = module;
+    p->fn_owners[p->fn_len] = owner;  /* 裸记录，不持引用 */
     p->fn_len++;
     return 0;
+}
+
+/* 实例 finalizer 调用：清除属于该模块的 fn 记录（裸 owner 不持引用，
+ * 实例被回收时若不清除，地址复用会让后续查找拿到无效记录）。
+ * 必须在 m3_FreeModule 之前调用。 */
+static void qjs_wasm_ref_pool_prune_module(JSRuntime *rt, IM3Module module)
+{
+    if (!module) return;
+    qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_registry_get(rt);
+    if (!p) return;
+    uint32_t w = 0;
+    for (uint32_t i = 0; i < p->fn_len; i++) {
+        if (p->fn_modules[i] == module) continue;  /* 丢弃 */
+        p->fn_funcs[w] = p->fn_funcs[i];
+        p->fn_modules[w] = p->fn_modules[i];
+        p->fn_owners[w] = p->fn_owners[i];
+        w++;
+    }
+    p->fn_len = w;
 }
 
 static int qjs_wasm_funcref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out)
@@ -750,7 +829,11 @@ static int qjs_wasm_funcref_intern(JSContext *ctx, JSValueConst val, m3ref_t *ou
     }
     qjs_wasm_exported_func_t *ef = qjs_wasm_exported_func_get(ctx, val);
     if (!ef) return -1; /* JS_GetOpaque2 已挂 TypeError */
-    if (qjs_wasm_funcref_register(ctx, ef->function, ef->instance)) return -1;
+    if (!JS_IsUndefined(ef->instance)) {
+        IM3Module module = qjs_wasm_instance_module_from(ctx, ef->instance);
+        if (qjs_wasm_funcref_register(ctx, ef->function, module, ef->instance))
+            return -1;
+    }
     *out = (m3ref_t)(uintptr_t)ef->function;
     return 0;
 }
@@ -1007,6 +1090,12 @@ typedef struct {
 typedef struct {
     qjs_wasm3_runtime_ref_t *rt_ref;
     IM3Module module;
+    /* 持有 Module JS 对象引用：wasm3 解析后的 function->wasm 等指针
+     * 指向 Module 的 m->data 拷贝，惰性编译在首次调用时还要读字节——
+     * 若 JS 侧丢弃 Module（如内联 new Instance(new Module(...))），
+     * Module finalizer 释放 m->data 会导致调用期读已释放内存。
+     * 2026-12-31 修复此前靠"实例化期预热编译"掩盖的悬空指针。 */
+    JSValue module_obj;
     IM3Memory memory;
     bool loaded;
     qjs_wasm_imported_func_t **imported_funcs;
@@ -1022,6 +1111,13 @@ typedef struct {
     JSValue exported_memory;
     JSValue exported_table;
 } qjs_wasm_instance_t;
+
+static IM3Module qjs_wasm_instance_module_from(JSContext *ctx, JSValueConst inst_val)
+{
+    qjs_wasm_instance_t *inst =
+        JS_GetOpaque(inst_val, js_wasm_instance_class_id);
+    return inst ? inst->module : NULL;
+}
 
 static qjs_wasm_instance_t *qjs_wasm_instance_get(JSContext *ctx, JSValueConst obj)
 {
@@ -1145,6 +1241,9 @@ static void finalizer_wasm_instance(JSRuntime *rt, JSValue val)
         /* 必须先释放模块（m3_FreeModule 会 unlink 导入内存 / detach 导出表），
          * 再释放 JS 包装对象：否则内存/表包装对象 finalizer 释放 M3Memory/
          * M3Table 后，m3_FreeModule 仍通过 i->module->memory 解引用已释放内存。 */
+        /* 先清 ref 池中属于本模块的 fn 弱记录（裸 owner），再释放模块：
+         * 否则悬空记录会被地址复用的新实例误匹配。 */
+        qjs_wasm_ref_pool_prune_module(rt, i->module);
         if (i->module) {
             if (i->module->runtime) {
                 m3_UnloadModule(i->module);
@@ -1173,6 +1272,9 @@ static void finalizer_wasm_instance(JSRuntime *rt, JSValue val)
             JS_FreeValueRT(rt, i->exported_table);
         }
         qjs_wasm3_runtime_ref_release(i->rt_ref);
+        if (!JS_IsUndefined(i->module_obj)) {
+            JS_FreeValueRT(rt, i->module_obj);
+        }
         js_free_rt(rt, i);
     }
 }
@@ -1182,6 +1284,9 @@ static void gc_mark_wasm_instance(JSRuntime *rt, JSValueConst val, JS_MarkFunc *
     qjs_wasm_instance_t *i = JS_GetOpaque(val, js_wasm_instance_class_id);
     if (!i) return;
 
+    if (!JS_IsUndefined(i->module_obj)) {
+        JS_MarkValue(rt, i->module_obj, mark_func);
+    }
     if (i->imported_funcs) {
         for (size_t j = 0; j < i->num_imported_funcs; j++) {
             qjs_wasm_imported_func_t *imported = i->imported_funcs[j];
@@ -1489,6 +1594,7 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
     instance->imported_table = JS_UNDEFINED;
     instance->exported_memory = JS_UNDEFINED;
     instance->exported_table = JS_UNDEFINED;
+    instance->module_obj = JS_UNDEFINED;
     JS_SetOpaque(opaque, instance);
 
     qjs_wasm_module_t *m = qjs_wasm_module_get(ctx, argv[0]);
@@ -1497,6 +1603,7 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
         JS_ThrowTypeError(ctx, "Invalid or uninitialized module");
         return JS_EXCEPTION;
     }
+    instance->module_obj = JS_DupValue(ctx, argv[0]);
 
     M3Result r = m3_ParseModule(env, &instance->module, m->data, m->size);
     if (r) {
@@ -1833,11 +1940,12 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
      * 导出函数 undefined（"cannot read property 'apply' of undefined"）。
      * 改为逐函数尝试编译：失败静默保留元数据，该函数首次被调用时由
      * 下方 exported-func 调用路径（!func->compiled 重试）抛出具体错误。 */
-    for (u32 i = 0; i < instance->module->numFunctions; ++i) {
-        IM3Function vf = &instance->module->functions[i];
-        if (vf->wasm && !vf->compiled && !vf->import.moduleUtf8)
-            CompileFunction(vf); /* M3Result 静默忽略 */
-    }
+    /* 2026-12-31 性能修复：移除实例化期的逐函数预热编译。wasm3 是惰性
+     * 编译设计——数百函数的 Emscripten 模块在 Instance 创建时全部立即
+     * 编译拖慢启动且绝大多数函数根本不会被调用；所有调用入口
+     * （op_Call/op_CallIndirect/op_CallRef/exported-func 调用路径）均已
+     * 有 !compiled → CompileFunction 的惰性兜底，start 函数由
+     * m3_RunStart 强制编译。 */
 
     qjs_wasm_sync_globals_to_module(instance);
     r = m3_RunStart(instance->module);
@@ -1856,10 +1964,12 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
     size_t exports_index = 0;
 
     /* wasm 的 ref.func 可以引用模块内任意函数（含未导出函数与导入函数）。
-     * 预先为所有函数登记所属 instance，既保证 ref pool 保活模块生命周期，
-     * 也让 funcref 返回 JS 时能包装成可调用对象而非降级为 nullref。 */
+     * 预先为所有函数登记 fn→instance 弱记录（不持引用），funcref 返回 JS
+     * 时据此包装成可调用对象而非降级为 nullref；实例回收时由 finalizer
+     * 清除记录。 */
     for (size_t i = 0; i < instance->module->numFunctions; ++i) {
-        if (qjs_wasm_funcref_register(ctx, &instance->module->functions[i], opaque))
+        if (qjs_wasm_funcref_register(ctx, &instance->module->functions[i],
+                                      instance->module, opaque))
             INSTANCE_EXCEPTION();
     }
 
@@ -1874,7 +1984,6 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
             qjs_wasm_exported_func_t *efunc = qjs_wasm_exported_func_get(ctx, val);
             if (efunc) {
                 efunc->instance = JS_DupValue(ctx, opaque);
-                if (qjs_wasm_funcref_register(ctx, f, opaque)) INSTANCE_EXCEPTION();
             }
             JSValue item = JS_NewObject(ctx);
             JS_DefinePropertyValueStr(ctx, item, "kind", JS_NewString(ctx, "function"), JS_PROP_C_W_E);

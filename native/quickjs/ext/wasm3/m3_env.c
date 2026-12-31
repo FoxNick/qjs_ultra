@@ -495,23 +495,26 @@ M3Result InitElements(IM3Module io_module) {
 
     i32 offset = 0;
     u32 tableIndex = 0;
-    /* 元素段 flags 编码（wasm 2.0 spec）：
-     *   0: active table0 funcidx      4: active explicit-table funcidx
-     *   1: passive elemkind+funcidx   5: passive elemexpr
-     *   2: active table0 elemexpr     6: active explicit-table elemexpr
-     *   3: declared elemkind+funcidx  7: declared elemexpr
-     * 注意 flags==2 是表达式形式且无显式表索引（bit1 在此表示 elemexpr 的
-     * active 主动段而不是 tableIdx 字段），不能按位组合推断。
-     * 2026-12-31 修复：旧映射 hasTableIdx={2,6}/isExprSeg=bit2/hasElemKind
-     * 含 flags==2 与规范相反，flags 2/4/5 的段全部解析错位。 */
-    /* isPassive 沿用 bit0 语义（含 declared，使 declared 跳过 active 专属
-     * 的 offset 表达式与落表分支）；被动段存储由 storePassive 排除 declared */
+    /* 元素段 flags 编码（wasm 2.0 spec，Binary Format / Element Segments）：
+     *   0: offset:expr funcidx*                          active table0
+     *   1: elemkind:u8 funcidx*                          passive
+     *   2: tableidx offset:expr elemkind:u8 funcidx*     active 显式表
+     *   3: elemkind:u8 funcidx*                          declared
+     *   4: offset:expr expr*                             active table0（表达式条目）
+     *   5: reftype:u8 expr*                              passive（表达式条目）
+     *   6: tableidx offset:expr reftype:u8 expr*         active 显式表（表达式条目）
+     *   7: reftype:u8 expr*                              declared（表达式条目）
+     * 2026-12-31 二次修复：上一版把 hasTableIdx/isExprSeg 的 {2,4} 恰好
+     * 写反（规范里 flags2 带 tableidx+elemkind+funcidx、flags4 是 table0
+     * 表达式段），且 flags 5/6/7 的 reftype 字节从未被消费。 */
     bool isPassive = (flags & 1) != 0;
     bool isDeclarative = (flags == 3 || flags == 7);
-    bool isExprSeg = (flags == 2 || flags == 5 || flags == 6 || flags == 7);
-    bool hasTableIdx = (flags == 4 || flags == 6);
-    bool hasElemKind = (flags == 1 || flags == 3);
+    bool isExprSeg = (flags == 4 || flags == 5 || flags == 6 || flags == 7);
+    bool hasTableIdx = (flags == 2 || flags == 6);
+    bool hasElemKind = (flags == 1 || flags == 2 || flags == 3);
+    bool hasRefType = (flags == 5 || flags == 6 || flags == 7);
 
+    u8 segElemTy = kFuncRef; /* 段内条目的引用类型（0x70 funcref / 0x6f externref） */
     M3TableInfo *ti = NULL;
     IM3Function **elemsSlot = NULL;
     if (hasTableIdx) {
@@ -523,17 +526,29 @@ M3Result InitElements(IM3Module io_module) {
     if (!isPassive) {
       _(EvaluateExpression(io_module, &offset, c_m3Type_i32, &bytes, end));
       _throwif("table underflow", offset < 0);
-      ti = tableIndex == 0
-               ? &io_module->tableInfo
-               : &io_module->extraTableInfo[tableIndex - 1];
-      elemsSlot = tableIndex == 0
-                      ? &io_module->tableElems
-                      : &io_module->extraTableElems[tableIndex - 1];
+      if (tableIndex == 0) {
+        /* 链接表（导入/导出）的实际尺寸以 M3Table.info 为权威：
+         * tableInfo 保存的是声明尺寸，JS 侧创建的表可能更大，
+         * 以声明 curSize 做 realloc 判据会把共享数组错误截断。 */
+        ti = io_module->table ? &io_module->table->info
+                              : &io_module->tableInfo;
+        elemsSlot = &io_module->tableElems;
+      } else {
+        ti = &io_module->extraTableInfo[tableIndex - 1];
+        elemsSlot = &io_module->extraTableElems[tableIndex - 1];
+      }
     }
     if (hasElemKind) {
       u8 elemKind;
       _(Read_u8(&elemKind, &bytes, end));
       _throwif("unsupported element kind", elemKind != 0);
+      segElemTy = kFuncRef;
+    } else if (hasRefType) {
+      u8 refType;
+      _(Read_u8(&refType, &bytes, end));
+      _throwif("unsupported reference type",
+               refType != 0x70 && refType != 0x6f);
+      segElemTy = (refType == 0x6f) ? kExternRef : kFuncRef;
     }
 
     u32 numElements;
@@ -563,10 +578,12 @@ M3Result InitElements(IM3Module io_module) {
         _throwifnull(newElems);
         *elemsSlot = newElems;
         if (tableIndex == 0 && io_module->table) {
+          /* 共享数组：M3Table 与模块必须同时看到新指针 */
           io_module->table->funcs = newElems;
-          io_module->table->info.curSize = (u32)endElement;
         }
         ti->curSize = (u32)endElement;
+        if (tableIndex == 0)
+          io_module->tableInfo.curSize = ti->curSize;
       }
     }
 
@@ -577,8 +594,8 @@ M3Result InitElements(IM3Module io_module) {
         // M3TableElemType uses raw wasm type bytes (0x70/0x6f), whereas
         // EvaluateExpression expects the compact M3ValueType enum.
         m3ref_t ref = 0;
-        u8 exprType = (!isPassive && ti->elemTy == kExternRef)
-                          ? c_m3Type_externref : c_m3Type_funcref;
+        u8 exprType = (segElemTy == kExternRef) ? c_m3Type_externref
+                                                : c_m3Type_funcref;
         _(EvaluateExpression(io_module, &ref, exprType, &bytes, end));
         function = (IM3Function)(uintptr_t)ref;
       } else {
@@ -906,25 +923,10 @@ static inline u32 TypeIOWidth(u8 i_type) {
 
 /* CompileFunction lays out return slots linearly and then aligns each
  * argument slot to 8 bytes (16 for v128). Mirror that exact layout here so
- * mixed v128/scalar signatures (e.g. (v128)->i32) do not shift arguments. */
-static u32 GetStackOffsetForArg(IM3Function i_function, u32 i_arg) {
-  u32 offset = 0;
-  IM3FuncType ftype = i_function->funcType;
-
-  for (u32 i = 0; i < ftype->numRets; ++i) {
-    offset += TypeIOWidth(d_FuncRetType(ftype, i));
-  }
-  for (u32 i = 0; i <= i_arg; ++i) {
-    u8 type = d_FuncArgType(ftype, i);
-    u32 width = TypeIOWidth(type);
-    u32 align = IsV128Type(type) ? 16 : 8;
-    offset = (offset + align - 1) & ~(align - 1);
-    if (i == i_arg) break;
-    offset += width;
-  }
-
-  return offset;
-}
+ * mixed v128/scalar signatures (e.g. (v128)->i32) do not shift arguments.
+ * 2026-12-31 性能修复：原 GetStackOffsetForArg 对每个参数都从头重算
+ * rets+args 前缀（O(n²)），长签名函数的每次调用放大为平方开销；
+ * 三个调用入口改为单遍增量游标（O(n)），布局结果逐参数一致。 */
 
 M3Result m3_CallV(IM3Function i_function, ...) {
   va_list ap;
@@ -955,9 +957,16 @@ M3Result m3_CallVL(IM3Function i_function, va_list i_args) {
 #endif
 
   u8 *argsBase = (u8 *)runtime->stack;
+  u32 arg_off = 0;
+  for (u32 _ri = 0; _ri < ftype->numRets; ++_ri)
+    arg_off += TypeIOWidth(d_FuncRetType(ftype, _ri));
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
-    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
+    u8 at = d_FuncArgType(ftype, i);
+    u32 align = IsV128Type(at) ? 16 : 8;
+    arg_off = (arg_off + align - 1) & ~(align - 1);
+    u8 *s = argsBase + arg_off;
+    arg_off += TypeIOWidth(at);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = va_arg(i_args, i32);
@@ -1022,9 +1031,16 @@ M3Result m3_Call(IM3Function i_function, uint32_t i_argc,
 #endif
 
   u8 *argsBase = (u8 *)runtime->stack;
+  u32 arg_off = 0;
+  for (u32 _ri = 0; _ri < ftype->numRets; ++_ri)
+    arg_off += TypeIOWidth(d_FuncRetType(ftype, _ri));
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
-    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
+    u8 at = d_FuncArgType(ftype, i);
+    u32 align = IsV128Type(at) ? 16 : 8;
+    arg_off = (arg_off + align - 1) & ~(align - 1);
+    u8 *s = argsBase + arg_off;
+    arg_off += TypeIOWidth(at);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = *(i32 *)i_argptrs[i];
@@ -1085,9 +1101,16 @@ M3Result m3_CallArgv(IM3Function i_function, uint32_t i_argc,
 #endif
 
   u8 *argsBase = (u8 *)runtime->stack;
+  u32 arg_off = 0;
+  for (u32 _ri = 0; _ri < ftype->numRets; ++_ri)
+    arg_off += TypeIOWidth(d_FuncRetType(ftype, _ri));
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
-    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
+    u8 at = d_FuncArgType(ftype, i);
+    u32 align = IsV128Type(at) ? 16 : 8;
+    arg_off = (arg_off + align - 1) & ~(align - 1);
+    u8 *s = argsBase + arg_off;
+    arg_off += TypeIOWidth(at);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = strtoul(i_argv[i], NULL, 10);

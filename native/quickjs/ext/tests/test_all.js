@@ -930,13 +930,13 @@ test('WebAssembly: 指令层 call_ref / return_call_ref / select_t / ref.is_null
 });
 
 test('WebAssembly: 指令层元素段 expr / table.init / externref / 多表路由', function () {
-    var B = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDwNgAAF/YAF/AXBgAX8BfwMFBAICAQIEBAFwAAIHFwMIY2FsbF9pbmQAAwR0Z2V0AAIBdAEACRECAkEACwLSAAvSAQsHAdIACwoiBAcAIAAaQQcLBwAgABpBDQsGACAAJQALCQAgACAAEQIACw==', 'base64'))).exports;
+    var B = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDwNgAAF/YAF/AXBgAX8BfwMFBAICAQIEBAFwAAIHFwMIY2FsbF9pbmQAAwR0Z2V0AAIBdAEACRICBEEACwLSAAvSAQsHcAHSAAsKIgQHACAAGkEHCwcAIAAaQQ0LBgAgACUACwkAIAAgABECAAs=', 'base64'))).exports;
     eq(B.call_ind(0), 7, 'active expr element segment (flags 2) + call_indirect');
     eq(B.call_ind(1), 13, 'active expr element segment second entry');
     eq(B.tget(0)(0), 7, 'table.get returns callable funcref');
     throws(function () { B.call_ind(2); }, 'call_indirect table OOB traps');
 
-    var C = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABGAVgAX8Bb2ACf28AYAAAYAFvAX9gAX8BfwMGBQABAgMEBAQBbwADBzAGBHRnZXQAAAR0c2V0AAEJaW5pdF9kcm9wAAIHaXNfbnVsbAADBGdyb3cABAF0AQAJDgIFAtBvC9BvCwcB0G8LCjEFBgAgACUACwgAIAAgASYACw8AQQBBAEEC/AwAAPwNAAsFACAA0QsJANBvIAD8DwAL', 'base64'))).exports;
+    var C = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABGAVgAX8Bb2ACf28AYAAAYAFvAX9gAX8BfwMGBQABAgMEBAQBbwADBzAGBHRnZXQAAAR0c2V0AAEJaW5pdF9kcm9wAAIHaXNfbnVsbAADBGdyb3cABAF0AQAJEAIFbwLQbwvQbwsHbwHQbwsKMQUGACAAJQALCAAgACABJgALDwBBAEEAQQL8DAAA/A0ACwUAIADRCwkA0G8gAPwPAAs=', 'base64'))).exports;
     eq(C.t.length, 3, 'externref table initial size');
     C.init_drop();
     eq(C.is_null(C.tget(0)), 1, 'passive externref expr segment + table.init');
@@ -949,7 +949,7 @@ test('WebAssembly: 指令层元素段 expr / table.init / externref / 多表路�
     eq(C.t.length, 5, 'table.grow visible from JS');
     eq(C.is_null(C.tget(4)), 1, 'table.grow fills ref.null extern');
 
-    var D = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCgJgAX8Bf2AAAX8DBQQAAAABBAcCcAABcAABBxwCB2NhbGxfdDEAAg5ncm93X2ZpbGxfY2FsbAADCRECBABBAAsBAAYBQQALAdIACwo4BAgAIAAaQe8ACwgAIAAaQd4BCwkAQQAgABEAAQsaANBwQQH8DwEaQQDSAUEB/BEBQQBBABEAAQs=', 'base64'))).exports;
+    var D = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCgJgAX8Bf2AAAX8DBQQAAAABBAcCcAABcAABBxwCB2NhbGxfdDEAAg5ncm93X2ZpbGxfY2FsbAADCRMCAgBBAAsAAQAGAUEAC3AB0gALCjgECAAgABpB7wALCAAgABpB3gELCQBBACAAEQABCxoA0HBBAfwPARpBANIBQQH8EQFBAEEAEQABCw==', 'base64'))).exports;
     eq(D.call_t1(0), 111, 'call_indirect on table 1 (flags 6 active expr segment)');
     eq(D.grow_fill_call(), 222, 'table.grow 1 + table.fill 1 + call_indirect on table 1');
     throws(function () { D.call_t1(9); }, 'call_indirect on table 1 OOB traps');
@@ -1063,3 +1063,38 @@ if (__fail > 0) {
     throw new Error(__fail + ' failures');
 }
 console.log('ALL TESTS PASSED');
+
+test('WebAssembly: 导入表模块 table.init / wasm 侧 table.grow / call_indirect', function () {
+    /* T: 表全部来自导入（Emscripten 标准形态，本地 numTables=0）——
+     * 回归 2026-12-31 修复：tableIndex 校验曾让此类模块所有 table 操作
+     * 越界（Compile_TableInit 漏 index-0 豁免、op_TblGrow 同） */
+    var tblT = new WebAssembly.Table({ initial: 2, maximum: 8, element: 'anyfunc' });
+    var T = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBQFgAAF/AhABA2VudgV0YWJsZQFwAQIIAwQDAAAABxYDBGluaXQAAARncm93AAEEY2FsbAACCQUBAQABAAoiAw4AQQBBAEEB/AwAAEEqCwkA0HBBAfwPAAsHAEEAEQAACw==', 'base64')), { env: { table: tblT } }).exports;
+    eq(T.init(), 42, 'table.init writes into imported table');
+    eq(T.call(), 42, 'call_indirect on imported table after table.init');
+    eq(T.grow(), 2, 'wasm-side table.grow on imported table returns old size');
+    eq(tblT.length, 3, 'wasm-side grow visible via JS table.length');
+    eq(T.call(), 42, 'call_indirect still works after imported-table grow');
+});
+
+test('WebAssembly: 多实例共享导入表 + JS 侧 grow 同步 + Module 丢弃后惰性编译', function () {
+    /* M1/M2 共享同一 JS Table（规范允许多实例导入同一表）——
+     * 回归 m3_LinkTable 链表同步：JS 侧 grow realloc 后所有链接
+     * 模块的 tableElems 必须同步，否则先链接实例的 call_indirect 悬空 */
+    var M1b = 'AGFzbQEAAAABBQFgAAF/AhABA2VudgV0YWJsZQFwAQIIAwMCAAAHCAEEY2FsbAABCQcBAEEACwEACg4CBABBBwsHAEEAEQAACw==';
+    var M2b = 'AGFzbQEAAAABBQFgAAF/AhABA2VudgV0YWJsZQFwAQIIAwMCAAAHCAEEY2FsbAABCQcBAEEACwEACg4CBABBDQsHAEEAEQAACw==';
+    var tbl2 = new WebAssembly.Table({ initial: 2, maximum: 8, element: 'anyfunc' });
+    /* 内联写法：Module 对象立即失去 JS 引用——回归 instance 持有
+     * Module 引用的修复（惰性编译在首次调用时仍需读 wasm 字节） */
+    var i1 = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(M1b, 'base64')), { env: { table: tbl2 } });
+    var i2 = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(M2b, 'base64')), { env: { table: tbl2 } });
+    eq(i2.exports.call(), 13, 'shared table slot holds last writer fn');
+    eq(i1.exports.call(), 13, 'first instance sees shared table correctly');
+    var prev = tbl2.grow(1);
+    eq(prev, 2, 'JS-side grow of shared table returns old size');
+    eq(i2.exports.call(), 13, 'call_indirect fine after JS-side grow (i2)');
+    eq(i1.exports.call(), 13, 'call_indirect fine after JS-side grow (i1, grow-sync regression)');
+    /* GC 压力后惰性编译仍正常（Module 数据拷贝被实例保活） */
+    for (var gi = 0; gi < 2000; gi++) { ({ x: gi, y: 'g' + gi }); }
+    eq(i1.exports.call(), 13, 'lazy compile OK under GC pressure after Module dropped');
+});

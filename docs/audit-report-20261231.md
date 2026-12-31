@@ -254,3 +254,35 @@
 - 央视频真实模块：Instance OK + 39/39 导出全部编译并执行成功
 - sql.js / brotli / badfn / Mb 全样本回归通过
 - `test_all.js` **427/427** Release + ASan 双构建通过
+
+## 十五、wasm3 引擎与业务层深度审计（2026-12-31 第六轮：性能 + 全量 bug 修正）
+
+本轮对 wasm3 引擎（编译层 / 运行层 / 模块层）与 wasm.c 业务接口层做深入审计，目标是在提升性能的同时修正全部已知 bug。修复共 12 项，含 2 个长期潜伏的严重缺陷（UAF / 数据悬空）。
+
+### A. 正确性修复
+
+1. **编译层 index-0 豁免（m3_compile.c）**：`Compile_TableInit` 的 tableIdx 校验加 `!= 0` 豁免——导入表模块（numTables=0）的 table.init 此前被拒编（延续 §十四的参照系修正）。
+2. **元素段 flags 全规范重写（m3_env.c InitElements）**：按 wasm 2.0 规范完整实现 8 种 flags 编码（0-7），含 reftype 字节校验（0x70/0x6f）、expr 段类型推断、链接表 0 以 `M3Table.info` 为权威尺寸、realloc 后同步 `tableInfo.curSize` 与 `table->funcs`。修正 §十四 中仍不完整的映射。
+3. **多实例共享表链表化（m3_bind.c / m3_env.h）**：`M3Table.mod` 单指针 → `table_link_next` 链表。m3_LinkTable 链接时同步 `tableInfo.curSize`；m3_GrowTable 遍历链表同步所有模块（修复 grow 后未同步模块悬空 UAF）；m3_FreeTable/m3_FreeModule 精确摘链。
+4. **op_\* 层链接表权威化（m3_exec.h）**：`op_CallIndirect/op_TblInit/op_TblFill/op_TblCopy/op_TblGrow` 对 tableIdx==0 改用 `module->table ? &module->table->info : &module->tableInfo`；op_TblGrow 成功后同步**所有**链接模块的 tableElems/curSize（修复 wasm 侧 grow 后其它模块视图悬空 UAF），并同步 JS Table 尺寸指针依赖的 `tableInfo.curSize`。
+5. **Instance 保活 Module（wasm.c，长期潜伏）**：`qjs_wasm_instance_t` 新增 `module_obj` 持 Module JS 引用。wasm3 惰性编译语义下，解析期保留指向 `m->data` 的字节指针、调用期才读取——若 JS 侧丢弃 Module 引用，其 finalizer 释放模块数据后调用任意函数都会读已释放内存（复现为 `make0: malformed Wasm binary, bodylen=5 head: 55 00 00 00 00`）。gc_mark/finalizer 配套。
+6. **ref 池弱记录化（wasm.c，长期潜伏）**：funcref 池 `fn_owners` 改存裸 JSValue 不持引用（原 Dup 设计把 Instance 永久钉死在全局池 → 交叉引用场景内存永不回收）；新增 `qjs_wasm_ref_pool_prune_module`（instance finalizer 中清条目）+ 静态注册表（finalizer 无 ctx 场景按 JSRuntime 定位）+ 地址复用自愈刷新（`qjs_wasm_funcref_register`）。externref 池语义不同（JS 值存于 wasm 侧）保持持引用不变。
+7. **m3_FreeTable funcs 遗赠（m3_bind.c）**：detach 分支（链表仍有模块）此前既不释放 funcs 就销毁 M3Table，而模块侧 finalizer 又放弃视图——JS Table 先于导入实例 finalizer 死亡时数组成孤儿（LSan 定位）。修复为遗赠给链表头模块唯一持有，其余放弃视图（防 double free）。
+8. **m3_FreeModule 泄漏收口（m3_module.c）**：extraTableElems 释放移出 else 分支（table 0 为导入/导出表时本地多表数组泄漏）；`tableImportInfo/memoryImportInfo` 改用 FreeImportInfo 统一释放字符串（原生遗留：每次解析含表/内存导入的模块泄漏两段 moduleUtf8/fieldUtf8）；删除重复 `m3_Free(memoryImportInfo)`（防双释放）。
+
+### B. 性能优化
+
+9. **参数布局 O(n²)→O(n)（m3_env.c）**：删除 `GetStackOffsetForArg`（每参数从头线性扫描），`m3_CallVL/m3_Call/m3_CallArgv` 改单遍增量游标（`arg_off` 对齐推进），逐参数布局与原实现完全一致。
+10. **实例化预热编译移除（wasm.c）**：删除实例化期逐函数立即编译循环——Emscripten 模块数百函数全部立即编译拖慢启动；回归惰性编译语义（首次调用时编译，失败延迟到调用期，错误信息不变）。
+
+### C. 基线与验证
+
+- **`test_all.js` 427/427**：Release + ASan 双构建通过；新增测试块：导入表模块 table.init / wasm 侧 table.grow / call_indirect（T 模块）、多实例共享表 + JS grow 同步 + Module 丢弃后惰性编译 GC 压力（M1/M2 模块）。
+- **LSan 0 泄漏**（`ASAN_OPTIONS=detect_leaks=1`，全量测试 + 真实样本 + 基准脚本均干净）——修复 3/7/8 的直接验证。
+- **真实样本回归**：sql.js（52 导出全编译）、brotli（22 导出全编译）、央视频 wasm（39 导出全编译，Instance OK）——ASan 下同样干净。
+- **性能基线（宿主 Release，三轮稳定值，wasm 专项新增）**：
+  - 最小模块 Module+Instance：< 1ms（惰性编译生效）
+  - 双参导出调用 ×200 万：1477–1531 ms（约 1.3M calls/s）；ASan 下 37.5 s
+  - 8 参导出调用 ×100 万：1264–1316 ms（约 0.78M calls/s）；ASan 下 30.1 s
+  - sql.js：compile 2ms + instantiate 9ms；首调含惰性编译摊销 2+2ms
+- **教训**：共享资源（表/内存）跨模块引用的释放责任必须单向明确——本轮之前 m3_FreeTable（"数组归模块"）与 m3_FreeModule（"数组归表"）互相踢皮球，只有配合 JS 引用图的具体死亡顺序才暴露为泄漏；所有权设计应以"最后一个持有者释放"为准绳显式建模。

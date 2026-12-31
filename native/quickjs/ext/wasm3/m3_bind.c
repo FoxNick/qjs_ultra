@@ -307,7 +307,6 @@ M3Result m3_NewTable(IM3Table* p_table, M3TableElemType tableElemTy,
 }
 
 M3Result m3_LinkTable(IM3Module io_module, IM3Table i_table) {
-  d_m3Assert(!i_table->mod && !io_module->table);
   // The caller is responsible to pass a M3Module need a table imported
   // and a valid M3Table.
   M3TableInfo info = i_table->info;
@@ -330,9 +329,24 @@ M3Result m3_LinkTable(IM3Module io_module, IM3Table i_table) {
     return m3Err_tableImportMissing;
   }
 
+  /* 多个实例（模块）可共享同一导入表（规范允许）。链接成链表，
+   * m3_GrowTable 扩容时会同步所有链接模块的 tableElems/curSize，
+   * 否则未同步模块的 tableElems 在 realloc 后悬空（UAF）。
+   * 2026-12-31 修复：原实现单指针覆盖 + release 下 assert 失效。 */
+  if (!i_table->mod) {
+    i_table->mod = io_module;
+    io_module->table_link_next = NULL;
+  } else {
+    IM3Module last = i_table->mod;
+    while (last->table_link_next) last = last->table_link_next;
+    last->table_link_next = io_module;
+    io_module->table_link_next = NULL;
+  }
   io_module->table = i_table;
   io_module->tableElems = i_table->funcs;
-  i_table->mod = io_module;
+  /* 模块侧镜像实际表尺寸：JS 侧 Table 包装的尺寸指针指向
+   * module->tableInfo.curSize（Table.length/get 边界依据） */
+  io_module->tableInfo.curSize = info.curSize;
   i_table->info.tableName = io_module->tableInfo.tableName;
 
   return m3Err_none;
@@ -350,9 +364,12 @@ M3Result m3_GrowTable(IM3Table i_table, uint32_t numToGrow) {
     return m3Err_mallocFailed;
   }
   i_table->funcs = newFuncs;
-  if (i_table->mod) {
-    i_table->mod->tableElems = i_table->funcs;
-    i_table->mod->tableInfo.curSize = newSize;
+  /* 同步所有链接模块（多实例共享同一导入表） */
+  IM3Module linked = i_table->mod;
+  while (linked) {
+    linked->tableElems = i_table->funcs;
+    linked->tableInfo.curSize = newSize;
+    linked = linked->table_link_next;
   }
   i_table->info.curSize = newSize;
 
@@ -374,8 +391,26 @@ IM3Table m3_GetTable(IM3Module io_module) {
 
 void m3_FreeTable(IM3Table i_table) {
   if (i_table->mod) {
-    // Detach the linked module.
-    i_table->mod->table = NULL;
+    // Detach every linked module's view (multi-instance shared import).
+    /* 2026-12-31 修复：原实现把所有模块的 tableElems 一并置 NULL 却不
+     * 释放 funcs——当 JS Table 包装先于导入实例 finalizer 死亡时
+     * （Table 生命周期不保证晚于实例），数组彻底成为孤儿（LSan:
+     * m3_GrowTable/op_TblGrow 的 realloc 泄漏）。现将数组遗赠给链表头
+     * 模块唯一持有（其死亡时经 m3_FreeModule 的 else 分支释放），
+     * 其余模块放弃视图，防止 double free。 */
+    IM3Module linked = i_table->mod;
+    bool bequeathed = false;
+    while (linked) {
+      IM3Module next = linked->table_link_next;
+      linked->table = NULL;
+      linked->table_link_next = NULL;
+      if (bequeathed)
+        linked->tableElems = NULL;
+      else
+        bequeathed = true; /* 链表头：唯一保留 funcs 所有权 */
+      linked = next;
+    }
+    i_table->mod = NULL;
   } else {
     // If a module is detached or no module is linked to
     // this table at all, the array is released here.
