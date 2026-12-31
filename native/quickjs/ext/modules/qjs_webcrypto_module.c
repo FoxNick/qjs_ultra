@@ -47,6 +47,7 @@ typedef enum {
     QJS_ALGORITHM_AES_GCM,
     QJS_ALGORITHM_AES_CTR,
     QJS_ALGORITHM_AES_CBC,
+    QJS_ALGORITHM_AES_KW,
     QJS_ALGORITHM_ECDSA,
     QJS_ALGORITHM_ECDH,
     QJS_ALGORITHM_PBKDF2,
@@ -137,6 +138,17 @@ static JSValue qjs_webcrypto_key_type(JSContext *cx, JSValueConst this_val);
 static JSValue qjs_webcrypto_key_usages(JSContext *cx, JSValueConst this_val);
 
 static JSValue qjs_get_random_values(JSContext *cx, JSValueConst this_val,
+    int argc, JSValueConst *argv);
+static JSValue qjs_random_uuid(JSContext *cx, JSValueConst this_val,
+    int argc, JSValueConst *argv);
+static JSValue qjs_cipher_aes_kw(JSContext *cx, qjs_str_t *data,
+    qjs_webcrypto_key_t *key, int encrypt);
+static JSValue qjs_cipher_dispatch(JSContext *cx,
+    qjs_webcrypto_algorithm_t *alg, JSValueConst options,
+    qjs_webcrypto_key_t *key, qjs_str_t *data, int encrypt);
+static JSValue qjs_webcrypto_wrap_key(JSContext *cx, JSValueConst this_val,
+    int argc, JSValueConst *argv);
+static JSValue qjs_webcrypto_unwrap_key(JSContext *cx, JSValueConst this_val,
     int argc, JSValueConst *argv);
 
 static JSValue qjs_webcrypto_key_make(JSContext *cx,
@@ -259,6 +271,19 @@ static qjs_webcrypto_entry_t qjs_webcrypto_alg[] = {
     {
       qjs_str("AES-CBC"),
       qjs_webcrypto_algorithm(QJS_ALGORITHM_AES_CBC,
+                              QJS_KEY_USAGE_ENCRYPT |
+                              QJS_KEY_USAGE_DECRYPT |
+                              QJS_KEY_USAGE_WRAP_KEY |
+                              QJS_KEY_USAGE_UNWRAP_KEY |
+                              QJS_KEY_USAGE_GENERATE_KEY,
+                              QJS_KEY_FORMAT_RAW |
+                              QJS_KEY_FORMAT_JWK,
+                              1)
+    },
+
+    {
+      qjs_str("AES-KW"),
+      qjs_webcrypto_algorithm(QJS_ALGORITHM_AES_KW,
                               QJS_KEY_USAGE_ENCRYPT |
                               QJS_KEY_USAGE_DECRYPT |
                               QJS_KEY_USAGE_WRAP_KEY |
@@ -427,7 +452,7 @@ static qjs_str_t
     },
 };
 
-static qjs_str_t qjs_webcrypto_alg_aes_name[3][3 + 1] = {
+static qjs_str_t qjs_webcrypto_alg_aes_name[4][3 + 1] = {
     {
         qjs_str("A128GCM"),
         qjs_str("A192GCM"),
@@ -448,6 +473,13 @@ static qjs_str_t qjs_webcrypto_alg_aes_name[3][3 + 1] = {
         qjs_str("A256CBC"),
         qjs_null_str,
     },
+
+    {
+        qjs_str("A128KW"),
+        qjs_str("A192KW"),
+        qjs_str("A256KW"),
+        qjs_null_str,
+    },
 };
 
 
@@ -462,6 +494,8 @@ static const JSCFunctionListEntry qjs_webcrypto_subtle[] = {
     JS_CFUNC_DEF("generateKey", 3, qjs_webcrypto_generate_key),
     JS_CFUNC_MAGIC_DEF("sign", 4, qjs_webcrypto_sign, 0),
     JS_CFUNC_MAGIC_DEF("verify", 4, qjs_webcrypto_sign, 1),
+    JS_CFUNC_DEF("wrapKey", 4, qjs_webcrypto_wrap_key),
+    JS_CFUNC_DEF("unwrapKey", 7, qjs_webcrypto_unwrap_key),
 };
 
 
@@ -475,8 +509,368 @@ static const JSCFunctionListEntry qjs_webcrypto_key_proto[] = {
 };
 
 
+
+static JSValue
+qjs_cipher_aes_kw(JSContext *cx, qjs_str_t *data, qjs_webcrypto_key_t *key,
+    int encrypt)
+{
+    int                 i, j, k, n, olen, outlen, rc;
+    uint64_t            tval;
+    u_char              *dst, *r, buf[16], a[8], t[16];
+    static const u_char iv[8] = {
+        0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6
+    };
+    JSValue             ret;
+    EVP_CIPHER_CTX      *ctx;
+    const EVP_CIPHER    *cipher;
+
+    if (data->length < (encrypt ? 16 : 24) || data->length % 8 != 0) {
+        JS_ThrowTypeError(cx, "AES-KW data length must be a multiple of 8 "
+                              "bytes and at least %d bytes",
+                          encrypt ? 16 : 24);
+        return JS_EXCEPTION;
+    }
+
+    /* RFC 3394 via single-block AES-ECB: works with both OpenSSL and
+     * BoringSSL (the latter does not expose EVP_aes_*_wrap()). */
+    switch (key->u.s.raw.length) {
+    case 16:
+        cipher = EVP_aes_128_ecb();
+        break;
+
+    case 24:
+        cipher = EVP_aes_192_ecb();
+        break;
+
+    case 32:
+        cipher = EVP_aes_256_ecb();
+        break;
+
+    default:
+        JS_ThrowTypeError(cx, "AES-KW invalid key length");
+        return JS_EXCEPTION;
+    }
+
+    n = (int) (data->length / 8) - (encrypt ? 0 : 1);
+    olen = (n + (encrypt ? 1 : 0)) * 8;
+
+    dst = js_malloc(cx, olen);
+    if (dst == NULL) {
+        return JS_ThrowOutOfMemory(cx);
+    }
+
+    ctx = EVP_CIPHER_CTX_new();
+    if (ctx == NULL) {
+        js_free(cx, dst);
+        qjs_webcrypto_error(cx, "EVP_CIPHER_CTX_new() failed");
+        return JS_EXCEPTION;
+    }
+
+    rc = EVP_CipherInit_ex(ctx, cipher, NULL, key->u.s.raw.start, NULL,
+                           encrypt);
+    if (rc == 1) {
+        rc = EVP_CIPHER_CTX_set_padding(ctx, 0);
+    }
+
+    if (rc != 1) {
+        qjs_webcrypto_error(cx, "EVP_CipherInit_ex() failed");
+        goto fail;
+    }
+
+    if (encrypt) {
+        memcpy(a, iv, sizeof(a));
+        memcpy(dst + 8, data->start, data->length);
+
+        for (j = 0; j < 6; j++) {
+            for (i = 1; i <= n; i++) {
+                r = dst + 8 + (i - 1) * 8;
+                memcpy(buf, a, 8);
+                memcpy(buf + 8, r, 8);
+
+                if (EVP_CipherUpdate(ctx, t, &outlen, buf, 16) != 1
+                    || outlen != 16)
+                {
+                    qjs_webcrypto_error(cx, "AES-KW encrypt failed");
+                    goto fail;
+                }
+
+                memcpy(a, t, 8);
+                tval = (uint64_t) n * j + i;
+                for (k = 0; k < 8; k++) {
+                    a[k] ^= (u_char) (tval >> (8 * (7 - k)));
+                }
+                memcpy(r, t + 8, 8);
+            }
+        }
+
+        memcpy(dst, a, 8);
+
+    } else {
+        memcpy(a, data->start, 8);
+        memcpy(dst, data->start + 8, data->length - 8);
+
+        for (j = 5; j >= 0; j--) {
+            for (i = n; i >= 1; i--) {
+                r = dst + (i - 1) * 8;
+                memcpy(buf, a, 8);
+                tval = (uint64_t) n * j + i;
+                for (k = 0; k < 8; k++) {
+                    buf[k] ^= (u_char) (tval >> (8 * (7 - k)));
+                }
+                memcpy(buf + 8, r, 8);
+
+                if (EVP_CipherUpdate(ctx, t, &outlen, buf, 16) != 1
+                    || outlen != 16)
+                {
+                    qjs_webcrypto_error(cx, "AES-KW decrypt failed");
+                    goto fail;
+                }
+
+                memcpy(a, t, 8);
+                memcpy(r, t + 8, 8);
+            }
+        }
+
+        if (memcmp(a, iv, sizeof(a)) != 0) {
+            JS_ThrowTypeError(cx, "AES-KW integrity check failed");
+            goto fail;
+        }
+    }
+
+    EVP_CIPHER_CTX_free(ctx);
+    ret = JS_NewArrayBufferCopy(cx, dst, olen);
+    js_free(cx, dst);
+    return ret;
+
+fail:
+
+    EVP_CIPHER_CTX_free(ctx);
+    js_free(cx, dst);
+    return JS_EXCEPTION;
+}
+
+
+static JSValue
+qjs_random_uuid(JSContext *cx, JSValueConst this_val, int argc,
+    JSValueConst *argv)
+{
+    u_char    *p;
+    uint32_t  i;
+    u_char    bytes[16], buf[36];
+
+    static const u_char hex[] = "0123456789abcdef";
+
+    if (RAND_bytes(bytes, 16) != 1) {
+        qjs_webcrypto_error(cx, "RAND_bytes() failed");
+        return JS_EXCEPTION;
+    }
+
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+
+    p = buf;
+
+    for (i = 0; i < 16; i++) {
+        *p++ = hex[bytes[i] >> 4];
+        *p++ = hex[bytes[i] & 0x0f];
+
+        if (i == 3 || i == 5 || i == 7 || i == 9) {
+            *p++ = '-';
+        }
+    }
+
+    return JS_NewStringLen(cx, (const char *) buf, sizeof(buf));
+}
+
+
+static JSValue
+qjs_webcrypto_wrap_key(JSContext *cx, JSValueConst this_val, int argc,
+    JSValueConst *argv)
+{
+    JSValue                    exported, data, json, ret, args[2];
+    qjs_str_t                  bytes;
+    const char                 *str;
+    qjs_webcrypto_key_t        *key, *wrapping_key;
+    qjs_webcrypto_algorithm_t  *alg;
+    qjs_webcrypto_key_format_t fmt;
+
+    fmt = qjs_key_format(cx, argv[0]);
+    if (fmt == QJS_KEY_FORMAT_UNKNOWN) {
+        return JS_EXCEPTION;
+    }
+
+    key = JS_GetOpaque2(cx, argv[1], QJS_CORE_CLASS_ID_WEBCRYPTO_KEY);
+    if (key == NULL) {
+        JS_ThrowTypeError(cx, "\"key\" is not a CryptoKey object");
+        return JS_EXCEPTION;
+    }
+
+    wrapping_key = JS_GetOpaque2(cx, argv[2],
+                                 QJS_CORE_CLASS_ID_WEBCRYPTO_KEY);
+    if (wrapping_key == NULL) {
+        JS_ThrowTypeError(cx, "\"wrappingKey\" is not a CryptoKey object");
+        return JS_EXCEPTION;
+    }
+
+    alg = qjs_key_algorithm(cx, argv[3]);
+    if (alg == NULL) {
+        return JS_EXCEPTION;
+    }
+
+    if (!key->extractable) {
+        JS_ThrowTypeError(cx, "provided key cannot be extracted");
+        return JS_EXCEPTION;
+    }
+
+    if (!(wrapping_key->usage & QJS_KEY_USAGE_WRAP_KEY)) {
+        JS_ThrowTypeError(cx, "wrapping key does not support wrapKey");
+        return JS_EXCEPTION;
+    }
+
+    if (wrapping_key->alg != alg) {
+        JS_ThrowTypeError(cx, "cannot wrap using \"%s\" with \"%s\" key",
+                          qjs_algorithm_string(alg),
+                          qjs_algorithm_string(wrapping_key->alg));
+        return JS_EXCEPTION;
+    }
+
+    args[0] = argv[0];
+    args[1] = argv[1];
+    exported = qjs_webcrypto_export_key(cx, JS_UNDEFINED, 2, args);
+    if (JS_IsException(exported)) {
+        return JS_EXCEPTION;
+    }
+
+    if (fmt == QJS_KEY_FORMAT_JWK) {
+        json = JS_JSONStringify(cx, exported, JS_UNDEFINED, JS_UNDEFINED);
+        JS_FreeValue(cx, exported);
+        if (JS_IsException(json)) {
+            return JS_EXCEPTION;
+        }
+
+        str = JS_ToCStringLen(cx, &bytes.length, json);
+        JS_FreeValue(cx, json);
+        if (str == NULL) {
+            return JS_EXCEPTION;
+        }
+
+        data = JS_NewArrayBufferCopy(cx, (const u_char *) str, bytes.length);
+        JS_FreeCString(cx, str);
+
+    } else {
+        data = exported;
+    }
+
+    if (JS_IsException(data)) {
+        return JS_EXCEPTION;
+    }
+
+    ret = qjs_typed_array_data(cx, data, &bytes);
+    if (JS_IsException(ret)) {
+        JS_FreeValue(cx, data);
+        return JS_EXCEPTION;
+    }
+
+    ret = qjs_cipher_dispatch(cx, alg, argv[3], wrapping_key, &bytes, 1);
+
+    JS_FreeValue(cx, data);
+    return ret;
+}
+
+
+static JSValue
+qjs_webcrypto_unwrap_key(JSContext *cx, JSValueConst this_val, int argc,
+    JSValueConst *argv)
+{
+    JSValue                    exported, plain, data, ret, iargs[5];
+    qjs_str_t                  bytes;
+    char                       *str;
+    qjs_webcrypto_key_t        *unwrapping_key;
+    qjs_webcrypto_algorithm_t  *alg;
+    qjs_webcrypto_key_format_t fmt;
+
+    fmt = qjs_key_format(cx, argv[0]);
+    if (fmt == QJS_KEY_FORMAT_UNKNOWN) {
+        return JS_EXCEPTION;
+    }
+
+    unwrapping_key = JS_GetOpaque2(cx, argv[2],
+                                   QJS_CORE_CLASS_ID_WEBCRYPTO_KEY);
+    if (unwrapping_key == NULL) {
+        JS_ThrowTypeError(cx, "\"unwrappingKey\" is not a CryptoKey object");
+        return JS_EXCEPTION;
+    }
+
+    alg = qjs_key_algorithm(cx, argv[3]);
+    if (alg == NULL) {
+        return JS_EXCEPTION;
+    }
+
+    if (!(unwrapping_key->usage & QJS_KEY_USAGE_UNWRAP_KEY)) {
+        JS_ThrowTypeError(cx, "unwrapping key does not support unwrapKey");
+        return JS_EXCEPTION;
+    }
+
+    if (unwrapping_key->alg != alg) {
+        JS_ThrowTypeError(cx, "cannot unwrap using \"%s\" with \"%s\" key",
+                          qjs_algorithm_string(alg),
+                          qjs_algorithm_string(unwrapping_key->alg));
+        return JS_EXCEPTION;
+    }
+
+    ret = qjs_typed_array_data(cx, argv[1], &bytes);
+    if (JS_IsException(ret)) {
+        return JS_EXCEPTION;
+    }
+
+    exported = qjs_cipher_dispatch(cx, alg, argv[3], unwrapping_key, &bytes,
+                                   0);
+    if (JS_IsException(exported)) {
+        return JS_EXCEPTION;
+    }
+
+    ret = qjs_typed_array_data(cx, exported, &bytes);
+    if (JS_IsException(ret)) {
+        JS_FreeValue(cx, exported);
+        return JS_EXCEPTION;
+    }
+
+    if (fmt == QJS_KEY_FORMAT_JWK) {
+        str = js_malloc(cx, bytes.length + 1);
+        if (str == NULL) {
+            JS_FreeValue(cx, exported);
+            return JS_ThrowOutOfMemory(cx);
+        }
+
+        memcpy(str, bytes.start, bytes.length);
+        str[bytes.length] = '\0';
+
+        data = JS_ParseJSON(cx, str, bytes.length, "unwrapKey");
+        js_free(cx, str);
+
+    } else {
+        data = JS_NewArrayBufferCopy(cx, bytes.start, bytes.length);
+    }
+
+    JS_FreeValue(cx, exported);
+    if (JS_IsException(data)) {
+        return JS_EXCEPTION;
+    }
+
+    iargs[0] = argv[0];
+    iargs[1] = data;
+    iargs[2] = argv[4];
+    iargs[3] = argv[5];
+    iargs[4] = argv[6];
+    plain = qjs_webcrypto_import_key(cx, JS_UNDEFINED, 5, iargs);
+
+    JS_FreeValue(cx, data);
+    return plain;
+}
+
 static const JSCFunctionListEntry qjs_webcrypto_export[] = {
     JS_CFUNC_DEF("getRandomValues", 1, qjs_get_random_values),
+    JS_CFUNC_DEF("randomUUID", 0, qjs_random_uuid),
     JS_OBJECT_DEF("subtle",
                   qjs_webcrypto_subtle,
                   qjs_nitems(qjs_webcrypto_subtle),
@@ -531,38 +925,9 @@ qjs_webcrypto_cipher(JSContext *cx, JSValueConst this_val,
         return ret;
     }
 
-    switch (alg->type) {
-    case QJS_ALGORITHM_RSA_OAEP:
-    case QJS_ALGORITHM_RSA_PKCS1_v1_5:
-        ret = qjs_cipher_pkey(cx, &data, key, encrypt);
-        if (JS_IsException(ret)) {
-            goto fail;
-        }
-
-        break;
-
-    case QJS_ALGORITHM_AES_GCM:
-        ret = qjs_cipher_aes_gcm(cx, &data, key, options, encrypt);
-        if (JS_IsException(ret)) {
-            goto fail;
-        }
-
-        break;
-
-    case QJS_ALGORITHM_AES_CTR:
-        ret = qjs_cipher_aes_ctr(cx, &data, key, options, encrypt);
-        if (JS_IsException(ret)) {
-            goto fail;
-        }
-
-        break;
-
-    case QJS_ALGORITHM_AES_CBC:
-    default:
-        ret = qjs_cipher_aes_cbc(cx, &data, key, options, encrypt);
-        if (JS_IsException(ret)) {
-            goto fail;
-        }
+    ret = qjs_cipher_dispatch(cx, alg, options, key, &data, encrypt);
+    if (JS_IsException(ret)) {
+        goto fail;
     }
 
     return ret;
@@ -570,6 +935,32 @@ qjs_webcrypto_cipher(JSContext *cx, JSValueConst this_val,
 fail:
 
     return JS_EXCEPTION;
+}
+
+
+static JSValue
+qjs_cipher_dispatch(JSContext *cx, qjs_webcrypto_algorithm_t *alg,
+    JSValueConst options, qjs_webcrypto_key_t *key, qjs_str_t *data,
+    int encrypt)
+{
+    switch (alg->type) {
+    case QJS_ALGORITHM_RSA_OAEP:
+    case QJS_ALGORITHM_RSA_PKCS1_v1_5:
+        return qjs_cipher_pkey(cx, data, key, encrypt);
+
+    case QJS_ALGORITHM_AES_GCM:
+        return qjs_cipher_aes_gcm(cx, data, key, options, encrypt);
+
+    case QJS_ALGORITHM_AES_CTR:
+        return qjs_cipher_aes_ctr(cx, data, key, options, encrypt);
+
+    case QJS_ALGORITHM_AES_KW:
+        return qjs_cipher_aes_kw(cx, data, key, encrypt);
+
+    case QJS_ALGORITHM_AES_CBC:
+    default:
+        return qjs_cipher_aes_cbc(cx, data, key, options, encrypt);
+    }
 }
 
 static JSValue
@@ -1649,7 +2040,7 @@ qjs_export_jwk_oct(JSContext *cx, qjs_webcrypto_key_t *key)
         }
 
     } else if (type >= QJS_ALGORITHM_AES_GCM
-               && type <= QJS_ALGORITHM_AES_CBC)
+               && type <= QJS_ALGORITHM_AES_KW)
     {
         switch (key->u.s.raw.length) {
         case 16:
@@ -2394,6 +2785,7 @@ qjs_webcrypto_export_key(JSContext *cx, JSValueConst this_val, int argc,
         case QJS_ALGORITHM_AES_GCM:
         case QJS_ALGORITHM_AES_CTR:
         case QJS_ALGORITHM_AES_CBC:
+        case QJS_ALGORITHM_AES_KW:
         case QJS_ALGORITHM_HMAC:
             ret = qjs_export_jwk_oct(cx, key);
             if (JS_IsException(ret)) {
@@ -2742,6 +3134,7 @@ qjs_webcrypto_generate_key(JSContext *cx, JSValueConst this_val,
     case QJS_ALGORITHM_AES_GCM:
     case QJS_ALGORITHM_AES_CTR:
     case QJS_ALGORITHM_AES_CBC:
+    case QJS_ALGORITHM_AES_KW:
     case QJS_ALGORITHM_HMAC:
         if (alg->type == QJS_ALGORITHM_HMAC) {
             ret = qjs_algorithm_hash(cx, options, &wkey->hash);
@@ -3884,6 +4277,7 @@ qjs_webcrypto_import_key(JSContext *cx, JSValueConst this_val, int argc,
     case QJS_ALGORITHM_AES_GCM:
     case QJS_ALGORITHM_AES_CTR:
     case QJS_ALGORITHM_AES_CBC:
+    case QJS_ALGORITHM_AES_KW:
         if (fmt == QJS_KEY_FORMAT_RAW) {
             switch (key_data.length) {
             case 16:
@@ -4530,6 +4924,7 @@ qjs_webcrypto_key_algorithm(JSContext *cx, JSValueConst this_val)
     case QJS_ALGORITHM_AES_GCM:
     case QJS_ALGORITHM_AES_CTR:
     case QJS_ALGORITHM_AES_CBC:
+    case QJS_ALGORITHM_AES_KW:
         /* AesKeyGenParams. */
 
         if (JS_DefinePropertyValueStr(cx, obj, "length",

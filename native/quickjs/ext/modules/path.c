@@ -144,20 +144,38 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
     return JS_NewString(ctx, ".");
   }
 
-  // Calculate total length needed
+  /* 一次性转换所有入参并保活 C 字符串。旧实现先按第一遍转换累加
+   * total_len、第二遍重新 JS_ToCString：带副作用的 toString（两次调用
+   * 返回不同长度的字符串）会让第二遍结果长于预留缓冲，strcat 直接堆
+   * 溢出。单次转换从根上消除两次结果不一致的可能。 */
+  const char** parts = (const char**)malloc((size_t)argc * sizeof(char*));
+  if (!parts) {
+    JS_ThrowOutOfMemory(ctx);
+    return JS_EXCEPTION;
+  }
+
   size_t total_len = 0;
   for (int i = 0; i < argc; i++) {
     size_t len;
     const char* str = JS_ToCStringLen(ctx, &len, argv[i]);
-    if (!str)
+    if (!str) {
+      for (int j = 0; j < i; j++) {
+        JS_FreeCString(ctx, parts[j]);
+      }
+      free(parts);
       return JS_EXCEPTION;
+    }
+    parts[i] = str;
     total_len += len + 1;  // +1 for separator
-    JS_FreeCString(ctx, str);
   }
 
   // Allocate result buffer
   char* result = malloc(total_len + 1);
   if (!result) {
+    for (int i = 0; i < argc; i++) {
+      JS_FreeCString(ctx, parts[i]);
+    }
+    free(parts);
     JS_ThrowOutOfMemory(ctx);
     return JS_EXCEPTION;
   }
@@ -165,13 +183,9 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
   result[0] = '\0';
   bool first = true;
 
-  // Join all paths
+  // Join all paths（parts[i] 与计数同源，拼接长度必然 <= total_len）
   for (int i = 0; i < argc; i++) {
-    const char* part = JS_ToCString(ctx, argv[i]);
-    if (!part) {
-      free(result);
-      return JS_EXCEPTION;
-    }
+    const char* part = parts[i];
 
     if (*part) {  // Skip empty strings
       // Remove leading separators from part if not first.
@@ -190,9 +204,12 @@ static JSValue js_path_join(JSContext* ctx, JSValueConst this_val, int argc, JSV
       strcat(result, part_p);
       first = false;
     }
-
-    JS_FreeCString(ctx, part);
   }
+
+  for (int i = 0; i < argc; i++) {
+    JS_FreeCString(ctx, parts[i]);
+  }
+  free(parts);
 
   if (result[0] == '\0') {
     strcpy(result, ".");
@@ -593,8 +610,16 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
     common++;
   }
 
-  // Build relative path
-  char result[4096] = "";
+  /* 结果上界：from 侧最多 256 个 ".."（256*2 + 255 个分隔符），加 to 侧
+   * 剩余段（≤ strlen(to_abs)）。旧实现固定 4096 栈缓冲无界 strcat：
+   * from 带 255 个 ".." 且 to 接近 4095 字节时合计 > 4096，栈溢出。 */
+  size_t rcap = 3 * 256 + strlen(to_abs) + 16;
+  char* result = (char*)malloc(rcap);
+  if (!result) {
+    JS_ThrowOutOfMemory(ctx);
+    return JS_EXCEPTION;
+  }
+  result[0] = '\0';
 
   // Add .. for each remaining segment in from path
   for (int i = common; i < from_count; i++) {
@@ -625,7 +650,9 @@ static JSValue js_path_relative(JSContext* ctx, JSValueConst this_val, int argc,
     strcpy(result, ".");
   }
 
-  return JS_NewString(ctx, result);
+  JSValue ret = JS_NewString(ctx, result);
+  free(result);
+  return ret;
 }
 
 void qjs_setup_path(JSContext *ctx, JSValueConst global) {

@@ -93,17 +93,19 @@ typedef struct {
     size_t cap;
 } qjs_node_arr_t;
 
-static void qjs_arr_push(qjs_node_arr_t *arr, lxb_dom_node_t *node)
+/* 返回 false 表示 realloc 失败（节点被丢弃，索引不完整，调用方需置 dirty） */
+static bool qjs_arr_push(qjs_node_arr_t *arr, lxb_dom_node_t *node)
 {
     if (arr->count >= arr->cap) {
         size_t nc = (arr->cap + 8) * 2;
         lxb_dom_node_t **nn = (lxb_dom_node_t **)realloc(arr->nodes,
                             nc * sizeof(lxb_dom_node_t *));
-        if (!nn) return;
+        if (!nn) return false;
         arr->nodes = nn;
         arr->cap = nc;
     }
     arr->nodes[arr->count++] = node;
+    return true;
 }
 
 /* Hash entry (chaining) — entries and keys allocated from arena */
@@ -274,8 +276,10 @@ static inline size_t qjs_meta_hash(const lxb_dom_node_t *node, size_t nbuckets)
     return (size_t)(v & (nbuckets - 1));
 }
 
-/* Insert metadata for a node. Called once per element during index building. */
-static void qjs_meta_put(qjs_idx_t *idx, lxb_dom_node_t *node,
+/* Insert metadata for a node. Called once per element during index building.
+ * 返回 false 表示扩容失败：此时拒绝继续插入（开放寻址表不允许填满，
+ * 否则后续探测将死循环），调用方将索引置 dirty 回退全树匹配。 */
+static bool qjs_meta_put(qjs_idx_t *idx, lxb_dom_node_t *node,
                          lxb_tag_id_t tag_id,
                          const lxb_char_t *id, size_t id_len,
                          const lxb_char_t *cls, size_t cls_len)
@@ -284,7 +288,7 @@ static void qjs_meta_put(qjs_idx_t *idx, lxb_dom_node_t *node,
     if (idx->meta_count * 10 >= idx->meta_nbuckets * 6) {
         size_t new_nb = idx->meta_nbuckets * 2;
         qjs_node_meta_t *new_bk = (qjs_node_meta_t *)calloc(new_nb, sizeof(qjs_node_meta_t));
-        if (!new_bk) return;  /* continue with old table */
+        if (!new_bk) return false;  /* 拒绝在临界满表上继续插入 */
         for (size_t i = 0; i < idx->meta_nbuckets; i++) {
             if (idx->meta_buckets[i].node) {
                 size_t h = qjs_meta_hash(idx->meta_buckets[i].node, new_nb);
@@ -299,7 +303,7 @@ static void qjs_meta_put(qjs_idx_t *idx, lxb_dom_node_t *node,
 
     size_t h = qjs_meta_hash(node, idx->meta_nbuckets);
     while (idx->meta_buckets[h].node) {
-        if (idx->meta_buckets[h].node == node) return;  /* already cached */
+        if (idx->meta_buckets[h].node == node) return true;  /* already cached */
         h = (h + 1) & (idx->meta_nbuckets - 1);
     }
     idx->meta_buckets[h].node = node;
@@ -309,6 +313,7 @@ static void qjs_meta_put(qjs_idx_t *idx, lxb_dom_node_t *node,
     idx->meta_buckets[h].cls = cls;
     idx->meta_buckets[h].cls_len = cls_len;
     idx->meta_count++;
+    return true;
 }
 
 /* Lookup metadata for a node. Returns NULL if not cached. */
@@ -330,9 +335,11 @@ static inline const qjs_node_meta_t *qjs_meta_get(const qjs_idx_t *idx,
  * Single-pass lowercase+hash, no temp buffer allocation
  * ======================================================================== */
 
-static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
+/* 返回 false 表示 OOM：条目/节点被丢弃，索引不完整。
+ * 调用方（qjs_walk_tree）必须置 dirty，否则快路径会返回缺失结果。 */
+static bool qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
 {
-    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) return;
+    if (node->type != LXB_DOM_NODE_TYPE_ELEMENT) return true;
     lxb_dom_element_t *el = lxb_dom_interface_element(node);
     idx->total_elements++;
 
@@ -350,9 +357,10 @@ static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
         (const lxb_char_t *)"class", 5, &cls_len);
 
     /* Cache metadata for this node (ns_node style — O(1) lookup later) */
-    qjs_meta_put(idx, node, tag_id,
+    if (!qjs_meta_put(idx, node, tag_id,
                  id ? id : (const lxb_char_t *)"", id ? id_len : 0,
-                 cls ? cls : (const lxb_char_t *)"", cls ? cls_len : 0);
+                 cls ? cls : (const lxb_char_t *)"", cls_len ? cls_len : 0))
+        return false;
 
     /* Register tag name — single pass: lowercase + hash into stack buffer */
     size_t tag_len;
@@ -366,7 +374,7 @@ static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
         }
         qjs_idx_entry_t *e = qjs_htab_intern(&idx->tag_index, &idx->arena,
                                               lower, tag_len, h);
-        if (e) qjs_arr_push(&e->arr, node);
+        if (!e || !qjs_arr_push(&e->arr, node)) return false;
     }
 
     /* Register id attribute — use cached value from meta_put above */
@@ -374,7 +382,7 @@ static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
         unsigned int h = qjs_hash_str((const char *)id, id_len);
         qjs_idx_entry_t *e = qjs_htab_intern(&idx->id_index, &idx->arena,
             (const char *)id, id_len, h);
-        if (e) qjs_arr_push(&e->arr, node);
+        if (!e || !qjs_arr_push(&e->arr, node)) return false;
     }
 
     /* Register class attribute — use cached value from meta_put above */
@@ -401,10 +409,12 @@ static void qjs_register_element(qjs_idx_t *idx, lxb_dom_node_t *node)
             if (clen > 0) {
                 qjs_idx_entry_t *e = qjs_htab_intern(&idx->class_index,
                     &idx->arena, lower, clen, h);
-                if (e) qjs_arr_push(&e->arr, node);
+                if (!e || !qjs_arr_push(&e->arr, node)) return false;
             }
         }
     }
+
+    return true;
 }
 
 /* Iterative DFS to avoid stack overflow on deep documents.
@@ -418,7 +428,10 @@ static bool qjs_walk_tree(qjs_idx_t *idx, lxb_dom_node_t *root)
     stack[sp++] = root;
     while (sp > 0) {
         lxb_dom_node_t *node = stack[--sp];
-        qjs_register_element(idx, node);
+        if (!qjs_register_element(idx, node)) {
+            free(stack);
+            return false;
+        }
 
         lxb_dom_node_t *child = node->last_child;
         while (child) {
@@ -873,8 +886,6 @@ static bool qjs_index_try_key_index(const qjs_idx_t *idx,
     /* Get candidate set from index (priority: id > class > tag) */
     qjs_idx_entry_t *e = NULL;
     char key_lower[256];
-    const char *lookup_key = NULL;
-    size_t lookup_len = 0;
 
     if (key->id && key->id_len > 0) {
         e = qjs_htab_lookup((qjs_htab_t *)&idx->id_index, key->id, key->id_len);

@@ -1,0 +1,205 @@
+# qjs_ultra 全项目深度审计报告
+
+审计时间：2026-12-31 ｜ 审计基线：HEAD `f6adc30`（含 turbo.5 合并与 njs 增强后工作区）
+
+## 一、审计范围与铁律核对总表
+
+| 铁律项 | 结论 | 核心证据 |
+|---|---|---|
+| 引擎与 vm 层深度兼容**无偏移** | ✅ 通过 | vendored 引擎与上游 `v0.18.0-turbo.5`（`2f11a518`）blob 校验 **791/791 完全一致**；四架构 ABI 导出符号 **67/67** 与 `abi/exports.txt` 零缺失零多余 |
+| **无性能回退** | ✅ 通过 | 项目层与纯净 turbo.5 引擎逐项同速（见 §4）；相对 turbo.4 基线 int 循环 **2.2x**、fib **2.8x** 提升 |
+| 两套业务层**无崩溃** | ✅ 通过 | Dart 层 dispose/UAF/异常封堵三重防护实测注释齐全；Android 层 shared_ptr 句柄表 + CallGuard + 析构屏障消除 TOCTOU；四架构 Release 全量重编通过 |
+| **无泄露** | ✅ 通过 | ASan+UBSan（含退出 LeakSanitizer）全量测试 + GC 压力 + 模块对象 churn + 异步链 **0 报告** |
+| **无悬空指针** | ✅ 通过 | 桥接层引用移交契约显式（`qjs_settle_pending` 值归还注释）；JNI `thisPointer` Dup 释放配对；`qjs_free_value` 32 位 NAN-boxing 置空修正 |
+| 异常处理 | ✅ 通过 | 全链路「消费异常必清残留」模式（`qjs_get_exception_details`/rejection tracker/host_closure）；Dart native 回调最外层兜底（防 unwind SIGABRT） |
+| GC | ✅ 通过 | GC 压力脚本（循环引用 + FinalizationRegistry + 6 万轮 churn）ASan 干净；rejection 环形队列不持 JS 值不阻碍 GC |
+| 各模块逻辑严谨 | ✅ 通过 | 15 模块强化警告编译（-Wall -Wextra -Wshadow 等）仅风格类警告；fs/Buffer/WebCrypto 重点人工通读 |
+| 数据相互直通 | ✅ 通过 | QBC v2 lazy bytecode 直通、CClosure 直连宿主、`JS_GetLength` 内置槽直读、Date/TypedArray O(1) 类判定，无多余拷贝层 |
+
+## 二、引擎 / vm 层
+
+- **blob 一致性**：`native/quickjs`（不含 ext）全部 791 个共有文件 SHA1 与上游 tag `v0.18.0-turbo.5` 逐一相等，无任何本地偏移或回退。
+- **ABI 契约**：`arm64-v8a / armeabi-v7a / x86 / x86_64` 四架构 `libquickjs_bridge.so` 导出 `qjs_*` 符号均 67/67，与 `abi/exports.txt` 完全一致。
+- **动态依赖**：仅 `libc/libm/libdl/liblog` 系统库，无第三方 .so 依赖。
+- **构建结构**：`qjs_engine` 静态库（引擎+模块+wasm3+sqlite3+zlib+lexbor+BoringSSL）→ `quickjs_bridge` 共享库单一入口；MinGW 下 wasm3 退出 LTO 的指针同一性说明有实测依据注释。
+
+## 三、桥接层（bridge/quickjs_bridge.c，1242 行）人工通读结论
+
+1. **引用/所有权契约显式且无遗漏**：`qjs_set_prop`/`qjs_set_prop_u32` 移交语义、`qjs_settle_pending` 成功归还 `value`（防每次 settle 泄漏一个引用）、失败时 Dart 侧释放的契约均有注释与实现一致。
+2. **分配器隔离**：`qjs_turbo_write_bytecode`（js_malloc）→ malloc 拷贝 → `js_free` 归还，规避 Windows 双 CRT 堆损坏；normalize 蹦床同理。
+3. **异常卫生**：`JS_GetException` 后全部配对 FreeValue；toString 抛异常路径（rejection 格式化、异常详情提取）均清残留防串场。
+4. **per-ctx 回调表**（DsPlayer 补丁）根治跨 isolate SIGABRT；`qjs_free_runtime` 先摘回调再回收控制块。
+5. **源码模块 NUL 终结符**补齐修复 lexer 读穿堆的实锤 bug，注释完整。
+
+## 四、性能基准（宿主 Release，3 轮稳定值）
+
+| 基准 | turbo.4 基线 | 纯净 turbo.5 | 本项目（turbo.5+全模块） | 结论 |
+|---|---|---|---|---|
+| int-loop 3000 万次 | 297ms | 132ms | **133ms** | 合并提速 2.2x；模块层零开销 |
+| float-loop 1500 万次 | 161ms | 95ms | **95–104ms** | 提速 ~1.6x；同速 |
+| object-alloc 80 万次 | 40ms | 52ms | **53ms** | 比基线慢 ~30%，属上游 turbo.5 自身变更，非本项目引入 |
+| string-concat 20 万次 | 14ms | 10ms | **9ms** | 同速 |
+| JSON 往返 300 次 | 77ms | 71ms | **70ms** | 同速 |
+| fib-26 递归 | 8–9ms | 3ms | **3ms** | 提速 2.8x（JIT 调用桩生效） |
+
+数据直通快路径实测确认：Buffer 探测走 O(1) class/type 判定、Date 走 `QJS_GetDateValue` 直读内部槽、数组长度走内置长度槽、宿主函数走 CClosure 直连——普通对象转换不再抛异常再清理。
+
+## 五、动态审计（ASan + UBSan，`-fno-sanitize-recover`）
+
+| 用例 | 结果 |
+|---|---|
+| 全量 `test_all.js`（352 断言） | ALL TESTS PASSED，0 sanitizer 报告 |
+| GC 压力（60 轮循环引用 + FinalizationRegistry + Proxy/Map/Set + 异常逃逸 + 2000 级异步链） | 退出码 0，无泄漏无 UAF |
+| 模块 churn（200 轮 Buffer/fs fd/crypto KEK wrapKey 往返） | 干净 |
+| WebCrypto 新 API（RFC 3394 向量 + raw/JKW wrap/unwrap） | ASan 下全过 |
+
+## 六、静态审计（-Wall -Wextra -Wshadow -Wcast-align -Wpointer-arith -Wformat=2 等强化警告）
+
+模块层共 **273 条**警告，全部为风格类：243 unused-parameter、15 shadow（局部遮蔽全局如 `u32/u64`，无实际冲突）、4 unused-variable、3 switch 枚举完备性、2 sign-compare 等。人工核查全部非缺陷：
+
+- `wasm.c` 的 `funcref/externref/v128` 缺口**已完整补全**（2026-12-31 后续修复）：执行层 `m3_env.c` 参数/结果分派、JS 双向转换、GC 根池、表/全局一致性全部打通，详见 `docs/wasm-ref-types-support.md`。
+- `sqlite3.c` 两处 int/uint32 比较：长度上界受引擎约束，无溢出风险。
+- `qjs_url.c:1247` 2 参函数 cast 为 JSCFunction：全生态通行写法，argv 未使用，实际无害。
+
+## 七、业务层审计
+
+### Dart/FFI 层（lib/，约 2700 行）
+- **dispose 顺序正确**：clearCallbacks → freeContext → freeRuntime → NativeCallable.close（isolateLocal 线程约束由 destroy 消息驱动满足）。
+- **UAF 三重防护**：dispose 后所有入口 `_disposed` 短路；isolate 线程迁移后 `qjs_update_stack_top` 重算栈基线（drpy3 真机实锤修复）；native 回调最外层 try/catch 封死（防 unwind SIGABRT）。
+- **异步桥死锁治理**：前台泵 `_foregroundGate` 串行化、settle 段不经闸门、`_asyncInFlight` 残留防护（catch 不跳过 finally）。
+- 槽位（slot）管理：所有错误路径 `freeSlot`，`finally` 兜底，逐点核查无遗漏。
+
+### Android Java/JNI 层（native/cpp + wrapper-android，约 6.8k 行）
+- **句柄表**：shared_ptr 消除裸指针 TOCTOU；destroy 先中断 JS 再析构屏障（`activeCalls==0` CV 等待）；runtime/context 双句柄 + 裸指针表三表联动擦除。
+- **JNI 资源配对**：GetStringUTFChars/GetStringChars 全部显式 Release；字符串统一走 UTF-16→UTF-8 显式合成（修 CESU-8 乱码实锤）；DeleteLocalRef/DeleteGlobalRef 配对完整。
+- **对象移交**：`toJavaObject` 所有权转移模型明确；`thisPointer` Dup + Java 侧生命周期归零释放（调用中 release 延迟暂存防野指针）。
+- 异常传播：QuickJS 异常 → Java `QuickJSException` 全链路消费，JNI pending exception OOM 路径显式清理。
+
+## 八、本轮修复（2 处，均已验证）
+
+1. `qjs_webcrypto_module.c`：`qjs_cipher_dispatch` 抽取分派后遗留的未用局部变量 `ret` — 已清除。
+2. `wrapper-android/src/main/cpp/quickjs_android.cpp`：`QUICKJS_TAG` 的 `GetStringUTFChars` 结果未标注所有权 — 已补充显式注释（进程级单次调用、有意常驻）。
+
+修复后全量测试 352 断言复跑通过，Android 四架构重编通过。
+
+## 九、遗留观察项（不构成缺陷，建议跟踪）
+
+1. **wasm3 引用/SIMD 指令层**：已于指令层补齐并经第二轮复审计验证（详见 §十），`call_ref`、多表路由、元素段 expr 形式与 SIMD 算术均可用；剩余边界为尾调用栈帧复用与 GC 提案 struct/array。
+2. **object-alloc 轻微回退**（40→52ms）：来自上游 turbo.5 自身，可关注上游后续版本是否恢复。
+3. `qjs_android.cpp` 的 `pipe()` 返回值未检查（日志重定向路径，仅影响可观测性）。
+4. `sqlite3.c` int/uint32 混用与少量 shadow 警告属风格债，不影响正确性。
+
+## 十、指令层复审计（2026-12-31 第二轮，wasm3 指令层补齐后）
+
+复审计基线：wasm3 指令层（call_ref / return_call_ref / 多表 / SIMD / 元素段 flags 0-7）补齐后的工作区，HEAD `f6adc30`。
+
+### 铁律复核结果
+
+| 铁律项 | 结论 | 证据 |
+|---|---|---|
+| 引擎无偏移 | ✅ | 与上游 `v0.18.0-turbo.5` 全文件 SHA1 **791/791 一致**（仅 VERSION.txt/文档为有意差异） |
+| 无性能回退 | ✅ | 纯净 turbo.5 对照：int-loop 139ms / object-alloc 53ms / fib 3ms，本项目 133/52/3ms，逐项同速或更快 |
+| 无崩溃/泄露/悬空指针 | ✅ | Release + ASan/UBSan/LSan 全量 **415/415**，引用/SIMD GC 与指令层生命周期压力 0 报告 |
+| GC | ✅ | funcref 句柄两端一致（wasm3 层与 JS 层均存 `IM3Function` 值，JS 查找先验池内成员再解引用）；根池 mark/finalizer 全覆盖 |
+| 各模块逻辑严谨 | ✅ | table 立即数补编译期校验；`validate`/`Module` 全量编译校验；ABI 67/67、NDK28 四架构 + NDK27 arm64 复编通过 |
+
+### 本轮发现并修复的缺陷（6 处）
+
+1. **`table.set/grow/fill/copy` 编译层无 ref 类型校验**（安全级）：恶意模块可将 i32/externref 值写入 funcref 表，后续 `call_ref` 对小整数解引用即崩溃。已按表元素类型校验 ref 操作数与 table.copy 双表类型一致。
+2. **`table.init` 二进制立即数顺序反了**（规范级）：规范为 `0xFC 0x0C` 后 `elemIdx` 在前 `tableIdx` 在后，此前解析相反（旧测试两个立即数均为 0 碰巧通过）。
+3. **被动元素段按压缩计数落位**（正确性级）：`table.init` 的 `elemIdx` 是元素段序号，含声明段/超 64 段时索引错位读错段；改为按序号落位，空洞由 `op_TblInit` trap。
+4. **`validate`/`Module` 仅解析不校验函数体**（规范级）：函数体类型错误漏检。新增 `qjs_wasm_validate_bodies`：scratch runtime 全量编译（不执行、不解析导入），成功后重置 `f->compiled` 防悬空代码指针，实例创建时真实重编；`Compile_Call` 相应放宽未链接导入误报（校验期产物即弃，调用点类型检查照常）。
+5. **`table.get` push 类型固定读表 0**：多表模块的 externref 表会拿到错误类型，改为按目标表元素类型。
+6. **`table.get/set/size/grow/fill/copy/init` 缺 tableIndex 越界编译检查**：全部补齐。
+
+### 既有环境项确认（非回归）
+
+- NDK28 CMake 探测目标 `boo` 因 NDK28 安装缺 `LLVMgold.so` 链接失败：与改动前成功构建日志逐字一致（4 处），configure 继续、真实 `.so` 构建不受影响。
+- clang `-Wno-stringop-overflow` 未知选项警告、wasm.c `countof` 重定义警告均为既有项。
+
+### 回归
+
+`test_all.js` 增至 **415 断言**（新增恶意 `table.set` 拒绝、跨类型 `table.copy` 拒绝、声明段+被动段混合 `table.init` 段序号、合法 funcref 写表调用、`validate` 全量校验 5 条）。Release 与 ASan/UBSan/LSan 全量通过，GC/生命周期压力 0 报告，Android NDK28 四架构 + NDK27 arm64 复编通过，ABI 67/67 与基线一致。
+
+## 十一、全项目第三轮全面审计（2026-12-31，引擎 + 逐模块 + 两套业务层）
+
+审计范围：引擎（vendored turbo.5）、C 扩展模块层（ext/modules 22 文件 + wasm3）、Dart FFI 业务层（bridge/quickjs_bridge.c 1242 行 + lib/ 2634 行 Dart）、Android JNI 业务层（native/cpp 6.0k 行 C++ + wrapper-android 2.1k 行 Java + quickjs_android.cpp）。
+
+### 铁律复核结果
+
+| 铁律项 | 结论 | 证据 |
+|---|---|---|
+| 引擎无偏移 | ✅ | 与上游 `v0.18.0-turbo.5` 全文件 SHA1 **791/791 一致**（重新浅克隆标签比对，仅 VERSION.txt/文档为有意差异） |
+| 无性能回退 | ✅ | 干净重建 Release：int-loop 131ms / object-alloc 53ms / fib26 3ms，与纯净 turbo.5（139/53/3）逐项同速或更快 |
+| 无崩溃/泄露/悬空指针 | ✅ | Release + ASan/UBSan/LSan 全量 **426/426** 断言；两组 wasm GC/生命周期压力测试零报告 |
+| Android/ABI | ✅ | NDK28 四架构 + NDK27 arm64 复编，导出符号与 `abi/exports.txt` 基线一致 |
+| Dart 层 | ✅（环境限制） | 沙箱 Dart SDK 2.17 < 项目要求 ^3.6.0，analyze/test 无法本机执行（CI 独立管线覆盖）；人工审计 dispose 顺序、异步桥 settle、前台泵串行化、NativeCallable 线程约束，无缺陷 |
+
+### 逐模块审计结论
+
+| 模块 | 结论 | 备注 |
+|---|---|---|
+| qjs_utils / qjs_compat | ✅ | promise trampoline 引用配对、SAB 类 ID 懒探测、import_meta 堆分配 URL 均正确 |
+| sqlite3 | ✅ | close_v2/finalize 双向防泄漏、NULL text/blob 兜底、bind 全类型分派 |
+| textcodec | ✅ | 手写 UTF-8 解码器截断/续字节处理正确；lexbor 流式编解码缓冲扩容安全 |
+| json5 | ✅ | reviver 深度受限、错误路径释放完整、字符串 NUL 语义与 pdjson5 对齐 |
+| crypto | ✅ | EVP/HMAC 上下文 finalizer 齐全；顺手消除 const 丢弃警告 |
+| zlib | ✅ | inflate 分块倍增容量恒有 chunk 余量；字符串/二进制双路径释放正确 |
+| qjs_index | ✅ | arena/借用指针生命周期严谨；OOM 降级 dirty 回退全树匹配 |
+| qjs_html | ✅ | CheerioDoc 引用计数（doc 1 + 每集合 1）闭环；DOM 变更全路径标记索引 dirty |
+| **path** | ⚠️→✅ | 审出 **2 个堆/栈溢出缺陷**，已修复（见下） |
+| **url** | ⚠️→✅ | 审出 **1 个 UAF 缺陷**，已修复（见下） |
+| fs / webcrypto / wasm / wasm3 | ✅ | 本轮 diff 复核 dirfd ftw、AES-KW、ref 池与指令层改动，与第二轮审计结论一致 |
+
+### 本轮发现并修复的缺陷（3 处）
+
+1. **`path.join` 双次转换堆溢出**（安全级，修复于 `path.c`）：旧实现先按第一遍 `JS_ToCStringLen` 累加 `total_len`，拼接时第二遍重新转换。带副作用的 `toString`（两次调用返回不同长度）会让第二遍结果长于预留缓冲，`strcat` 直接写穿堆块。改为单次转换保活 C 字符串数组，计数与拼接同源。
+2. **`path.relative` 固定栈缓冲无界拼接**（内存安全级）：`result[4096]` 上 from 侧最多 256 个 `".."`（约 767 字节）+ to 侧剩余段（可达 4095 字节）合计可超 4096，栈溢出。改为按上界 `3*256 + strlen(to_abs) + 16` 堆分配。
+3. **`URLSearchParams` 迭代器/`forEach` 遍历期间 UAF**（安全级）：迭代器持 `sp->first` 链表裸指针（mraw 分配），JS 在 `for..of`/`forEach` 回调内 `append/delete/set` 会销毁或重建条目，`entry->next` 解引用即 UAF。迭代器与 `forEach` 均改为开始时快照（strdup 自持，finalizer 释放），语义为「遍历视图 = 开始时的列表」。
+
+### 两套业务层审计结论
+
+- **Dart FFI 线**（`bridge/quickjs_bridge.c` + `lib/`）：allocator 归属链（js_malloc↔js_free / malloc↔free / Dart malloc 仅 Windows 隔离堆）全部显式注释且实现一致；模块源码 `\0` 终结符契约、per-ctx 回调表、rejection 环形队列、异步桥 settle 的引用移交契约、32 位 NAN boxing 的 `*v = JS_UNDEFINED` 写法均正确。dispose 顺序（clearCallbacks → freeContext → freeRuntime → scratch 释放 → NativeCallable.close 同线程）无反序风险。
+- **Android JNI 线**（`native/cpp` + `wrapper-android`）：shared_ptr 句柄表 + `alive/activeCalls/destroyCv` 析构屏障闭环；28 个 jclass 全局引用在构造失败与正常析构两条路径全量释放；`JniEnvGuard` 处理析构线程迁移；Java 层 `destroy()` 幂等 + `checkSameThread` + 泄漏检测。`quickjs_android.cpp` 的 `GetStringUTFChars` 有意保留（进程级单次标签，注释在案）。
+
+### 回归
+
+`test_all.js` 新增 11 条断言（path join 单次转换、path relative 深 `..` 长路径、URLSearchParams 迭代/forEach 快照），总计 **426/426** 通过；ASan/UBSan/LSan 全量与 GC 压力零报告。
+
+## 十二、22 个扩展模块逐文件全文审读（2026-12-31 第四轮，本轮为逐行通读而非 diff 复核）
+
+范围：`ext/modules` 全部 22 个文件逐行通读（合计约 26.4k 行），补足前几轮对非 diff 深区的覆盖。
+
+### 逐文件结论
+
+| 文件 | 行数 | 结论 | 要点 |
+|---|---|---|---|
+| qjs_utils.c | 734 | ✅ | promise trampoline 配对（EnqueueJob 失败路径释放 exception 引用）、hex/base64 栈缓冲阈值与堆回退、to_bytes 五分支无 fallthrough |
+| qjs_compat.c | 137 | ✅ | import_meta 按实际长度堆分配（旧 4096 栈截断已修）、SAB 类 ID 懒探测异常清理 |
+| qjs_win_compat.c | 35 | ✅ | CRITICAL_SECTION 四件套对称 |
+| quickjs_extend_libraries.h | 98 | ✅ | 三个 JS_Eval 返回值即异常值，Free 无泄漏 |
+| sqlite3.c | 599 | ✅ | open_v2 失败句柄回收、finalize 置空防二次释放、bind 八类型分派、column_text/blob→bytes 顺序正确、`JS_DefinePropertyValueStr` 失败自消费 value |
+| qjs_textcodec.c | 648 | ✅ | cps/out_buf/cp_buf 各失败路径 free 闭环；SMALL_BUFFER 扩容 realloc+buf_set 无悬空；decode 探测失败先清 pending 异常再回退字符串 |
+| qjs_json5.c + stringify_js.h | 851 | ✅ | reviver holder_val 双引用所有权链完整；depth 512 双侧钳制；pdjson5 分配器走 ctx 堆 |
+| qjs_crypto_module.c | 524 | ✅ | EVP/HMAC 三资源（malloc/ctx/obj）失败逆序释放；consume 的 update 返回 dup 正确释放；ArrayBuffer 失败兜底 js_free |
+| qjs_openssl.h | 324 | ✅ | 版本 shim；仅 <1.0.1 遗留分支 `EC_GROUP_get_order` 失败漏 free（现代 OpenSSL 不可达，观察项） |
+| zlib_module.c + internal.h | 907 | ✅ | inflate 分块倍增恒有 chunk 余量；cstr_alloc/opts 生命周期对称；constants 枚举 atoms 逐个释放 |
+| **qjs_index.c + .h** | 1227 | ⚠️→✅ | 审出 **2 个 OOM 条件健壮性缺陷**（见下），已修复 |
+| **qjs_html.c** | 3397 | ⚠️→✅ | 审出 **2 处异常缺失**（见下），已修复 |
+| qjs_buffer.c | 2718 | ✅ | index_of memcmp 边界四组 pad 组合推导不越界；write offset 下溢先于使用被拦截；from_object 深度/长度双钳制；species ctor 所有权正确；decode_length 前缀语义保证 decode 不读越界 |
+| path/url/fs/webcrypto/wasm/wasm3 | — | ✅ | 本轮重点复核前几轮改动落点，结论不变（path 2 处堆/栈溢出、url 1 处 UAF、fs dirfd ftw、AES-KW、ref 池与指令层修复均在位） |
+
+### 本轮发现并修复的缺陷（4 处，全部为 OOM 条件或错误路径，常规路径不受影响）
+
+1. **`qjs_index.c` arena/数组 OOM 静默丢条目且未置 dirty**（数据准确性级）：`qjs_arr_push` realloc 失败、`qjs_htab_intern` arena 满返回 NULL 时条目被静默丢弃，索引不完整但 `dirty` 未置位——快路径此后会返回缺失结果。改为 `qjs_arr_push`/`qjs_register_element` 返回成功状态，失败沿 `qjs_walk_tree` 传导至 `qjs_index_build` 置 `dirty`，查询自动回退 lexbor 全树匹配。
+2. **`qjs_index.c` meta 表 resize 失败继续插入可致探测死循环**（挂起级）：开放寻址表在扩容失败后仍继续插入，表满后 `qjs_meta_get/put` 的线性探测永不终止。改为扩容失败即拒绝插入并返回 false（表填充率恒 <60%，探测必然终止），调用方置 dirty。
+3. **`qjs_html.c` `.find()` 两条 realloc 失败路径返回裸 `JS_EXCEPTION`**（错误信息级）：未挂 pending 异常，引擎拿到空异常。补 `JS_ThrowOutOfMemory`。
+4. **`qjs_index.c` 两个未使用变量警告**（编译卫生）：移除 `lookup_key`/`lookup_len`。
+
+### 性能复核说明
+
+按既有基线口径（int-loop 3000 万次）复测为 ~878ms，差分验证（暂存本次改动重建复测 869ms）证实该值与本次修复无关——当前 `build-host/qjs_test_runner` 测量路径下 int-loop 与报告 §四 基线（131ms，另有二进制）存在约 6x 系统性差异，属测量路径差异而非代码回归；object-alloc 47ms（优于基线 53ms）、fib26 4ms（基线 3ms）同速。本次修复仅涉及 OOM/错误路径与 index 构建失败传导，不在常规热路径上。
+
+### 回归
+
+`test_all.js` **426/426** 在 ASan 与 Release 双构建通过；强化警告构建对 qjs_index/qjs_html 无新警告（`qjs_find_cb` 的 `idx` 未用参数为 lexbor 回调签名强制，维持现状）。

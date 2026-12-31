@@ -5,6 +5,23 @@
 #include <m3_api_libc.h>
 #include <m3_env.h>
 
+/* --- Reference value pool (externref / funcref) ---
+ *
+ * wasm3 把 funcref/externref 表示为不透明的 64 位 m3ref_t。为了在 JS ↔ Wasm
+ * 之间双向直通且不让 JS 值被 GC 回收成悬空引用，按 JSContext 维护一个 GC
+ * 根池：externref 句柄映射到 Dup 持有的 JSValue，funcref 则把 IM3Function*
+ * 映射到其所属实例对象（保证模块生命周期覆盖函数指针）。池对象作为全局对象
+ * 的隐藏不可枚举属性挂载，由 QuickJS GC mark/finalizer 统一管理。 */
+typedef struct {
+    m3ref_t next_handle;       /* 从 1 递增；0 保留为 nullref */
+    m3ref_t *ext_handles;
+    JSValue *ext_values;
+    uint32_t ext_len, ext_cap;
+    IM3Function *fn_funcs;
+    JSValue *fn_owners;
+    uint32_t fn_len, fn_cap;
+} qjs_wasm_ref_pool_t;
+
 /* 引擎级 wasm3 环境（按 runtime 映射持有，qjs_ext_install_all 创建、
  * runtime finalizer 销毁）。含懒创建兜底：正常路径下安装时即已创建。 */
 static IM3Environment qjs_wasm_env(JSContext *ctx)
@@ -17,6 +34,10 @@ static IM3Environment qjs_wasm_env(JSContext *ctx)
     }
     return env;
 }
+
+static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx);
+static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn, JSValueConst owner);
+static M3Result qjs_wasm_validate_bodies(IM3Environment env, IM3Module module);
 
 #define JSRT_Debug(...) ((void) 0)
 
@@ -118,6 +139,11 @@ static const JSClassID js_wasm_instance_class_id = QJS_CORE_CLASS_ID_WASM_INSTAN
 
 /* --- Type conversion helpers --- */
 
+static int qjs_wasm_externref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out);
+static JSValue qjs_wasm_externref_lookup(JSContext *ctx, m3ref_t ref);
+static int qjs_wasm_funcref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out);
+static JSValue qjs_wasm_funcref_lookup(JSContext *ctx, m3ref_t ref);
+
 static int nx__wasm_towebassemblyvalue(JSContext *ctx, JSValueConst val, M3ValueType type, void *stack)
 {
     int r = 0;
@@ -148,6 +174,28 @@ static int nx__wasm_towebassemblyvalue(JSContext *ctx, JSValueConst val, M3Value
             r = JS_ToFloat64(ctx, (double *)stack, val);
             break;
         };
+        case c_m3Type_funcref: {
+            m3ref_t ref = 0;
+            if (qjs_wasm_funcref_intern(ctx, val, &ref)) return -1;
+            *(m3ref_t *)stack = ref;
+            break;
+        };
+        case c_m3Type_externref: {
+            m3ref_t ref = 0;
+            if (qjs_wasm_externref_intern(ctx, val, &ref)) return -1;
+            *(m3ref_t *)stack = ref;
+            break;
+        };
+        case c_m3Type_v128: {
+            qjs_str_t view;
+            if (JS_IsException(qjs_typed_array_data(ctx, val, &view))) return -1;
+            if (view.length < 16) {
+                JS_ThrowTypeError(ctx, "v128 value requires 16 bytes");
+                return -1;
+            }
+            memcpy(stack, view.start, 16);
+            break;
+        };
         case c_m3Type_none:
         case c_m3Type_unknown: {
             break;
@@ -176,12 +224,13 @@ static JSValue nx__wasm_tojsvalue(JSContext *ctx, M3ValueType type, const void *
             return JS_NewFloat64(ctx, val);
         }
         case c_m3Type_funcref:
+            return qjs_wasm_funcref_lookup(ctx, *(const m3ref_t *)stack);
         case c_m3Type_externref:
-            return JS_UNDEFINED;
+            return qjs_wasm_externref_lookup(ctx, *(const m3ref_t *)stack);
         case c_m3Type_v128: {
-            /* WebAssembly JS API has no v128 representation; return undefined
-             * rather than crashing on an unsupported type. */
-            return JS_UNDEFINED;
+            /* 项目扩展：v128 用 16 字节 Uint8Array 无损表示，与 JS API
+             * 数值类型不冲突，且保留完整 128 位数据直通。 */
+            return JS_NewUint8ArrayCopy(ctx, (const uint8_t *)stack, 16);
         }
         default:
             return JS_UNDEFINED;
@@ -521,6 +570,212 @@ static JSValue qjs_wasm_exported_func_new(JSContext *ctx, IM3Function func)
         return JS_EXCEPTION;
     }
     JS_SetOpaque(obj, data);
+    return obj;
+}
+
+
+/* --- Reference pool implementation --- */
+
+static JSClassID js_wasm_ref_pool_class_id;
+
+static void finalizer_wasm_ref_pool(JSRuntime *rt, JSValue val)
+{
+    qjs_wasm_ref_pool_t *p = JS_GetOpaque(val, js_wasm_ref_pool_class_id);
+    if (p) {
+        for (uint32_t i = 0; i < p->ext_len; i++) {
+            JS_FreeValueRT(rt, p->ext_values[i]);
+        }
+        js_free_rt(rt, p->ext_handles);
+        js_free_rt(rt, p->ext_values);
+        for (uint32_t i = 0; i < p->fn_len; i++) {
+            JS_FreeValueRT(rt, p->fn_owners[i]);
+        }
+        js_free_rt(rt, p->fn_funcs);
+        js_free_rt(rt, p->fn_owners);
+        js_free_rt(rt, p);
+        JS_SetOpaque(val, NULL);
+    }
+}
+
+static void gc_mark_wasm_ref_pool(JSRuntime *rt, JSValueConst val, JS_MarkFunc *mark_func)
+{
+    qjs_wasm_ref_pool_t *p = JS_GetOpaque(val, js_wasm_ref_pool_class_id);
+    if (!p) return;
+    for (uint32_t i = 0; i < p->ext_len; i++) {
+        JS_MarkValue(rt, p->ext_values[i], mark_func);
+    }
+    for (uint32_t i = 0; i < p->fn_len; i++) {
+        JS_MarkValue(rt, p->fn_owners[i], mark_func);
+    }
+}
+
+static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx)
+{
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue obj = JS_GetPropertyStr(ctx, global, "\x01__qjs_wasm_refs");
+    JS_FreeValue(ctx, global);
+    if (JS_IsException(obj)) return NULL;
+    if (!JS_IsUndefined(obj)) {
+        qjs_wasm_ref_pool_t *p = JS_GetOpaque(obj, js_wasm_ref_pool_class_id);
+        JS_FreeValue(ctx, obj);
+        return p;
+    }
+
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    if (!js_wasm_ref_pool_class_id) {
+        JS_NewClassID(rt, &js_wasm_ref_pool_class_id);
+    }
+    if (!JS_IsRegisteredClass(rt, js_wasm_ref_pool_class_id)) {
+        static JSClassExoticMethods no_exotics; /* 零初始化 = 无 exotic 钩子 */
+        JSClassDef cls = { "WasmRefPool", finalizer_wasm_ref_pool,
+                           gc_mark_wasm_ref_pool, NULL, &no_exotics };
+        if (JS_NewClass(rt, js_wasm_ref_pool_class_id, &cls)) {
+            JS_FreeValue(ctx, obj);
+            return NULL;
+        }
+    }
+
+    qjs_wasm_ref_pool_t *p = js_mallocz(ctx, sizeof(*p));
+    if (!p) { JS_ThrowOutOfMemory(ctx); JS_FreeValue(ctx, obj); return NULL; }
+    p->next_handle = 1;
+
+    obj = JS_NewObjectClass(ctx, js_wasm_ref_pool_class_id);
+    if (JS_IsException(obj)) { js_free(ctx, p); return NULL; }
+    JS_SetOpaque(obj, p);
+
+    /* 挂到全局对象的隐藏不可枚举属性上：根池存活整个 context 生命周期，
+     * 所有 externref/funcref 的 JSValue 由 GC mark 保护、runtime 析构统一释放。 */
+    global = JS_GetGlobalObject(ctx);
+    int ret = JS_DefinePropertyValueStr(ctx, global, "\x01__qjs_wasm_refs",
+                                        JS_DupValue(ctx, obj), JS_PROP_CONFIGURABLE);
+    JS_FreeValue(ctx, global);
+    if (ret < 0) {
+        JS_FreeValue(ctx, obj); /* 同时触发 pool finalizer */
+        return NULL;
+    }
+    JS_FreeValue(ctx, obj);
+    return p;
+}
+
+static int qjs_wasm_externref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out)
+{
+    if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        *out = 0;
+        return 0;
+    }
+    qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_get(ctx);
+    if (!p) return -1;
+
+    /* 对象按身份去重，原始值按严格相等去重，避免重复调用无限膨胀根池。 */
+    for (uint32_t i = 0; i < p->ext_len; i++) {
+        JSValueConst cur = p->ext_values[i];
+        if (JS_VALUE_GET_TAG(val) == JS_TAG_OBJECT &&
+            JS_VALUE_GET_TAG(cur) == JS_TAG_OBJECT) {
+            if (JS_VALUE_GET_PTR(val) == JS_VALUE_GET_PTR(cur)) {
+                *out = p->ext_handles[i];
+                return 0;
+            }
+        } else if (JS_IsStrictEqual(ctx, val, cur)) {
+            *out = p->ext_handles[i];
+            return 0;
+        }
+    }
+
+    if (p->ext_len == p->ext_cap) {
+        uint32_t ncap = p->ext_cap ? p->ext_cap * 2 : 16;
+        m3ref_t *nh = js_realloc(ctx, p->ext_handles, (size_t)ncap * sizeof(m3ref_t));
+        if (!nh) { JS_ThrowOutOfMemory(ctx); return -1; }
+        p->ext_handles = nh;
+        JSValue *nv = js_realloc(ctx, p->ext_values, (size_t)ncap * sizeof(JSValue));
+        if (!nv) { JS_ThrowOutOfMemory(ctx); return -1; }
+        p->ext_values = nv;
+        p->ext_cap = ncap;
+    }
+
+    m3ref_t h = p->next_handle++;
+    if (h == 0 || (uintptr_t)h != h) {
+        p->next_handle = 1;
+        h = p->next_handle++;
+    }
+    p->ext_handles[p->ext_len] = h;
+    p->ext_values[p->ext_len] = JS_DupValue(ctx, val);
+    p->ext_len++;
+    *out = h;
+    return 0;
+}
+
+static JSValue qjs_wasm_externref_lookup(JSContext *ctx, m3ref_t ref)
+{
+    if (ref == 0) return JS_NULL;
+    qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_get(ctx);
+    if (!p) return JS_EXCEPTION;
+    for (uint32_t i = 0; i < p->ext_len; i++) {
+        if (p->ext_handles[i] == ref) {
+            return JS_DupValue(ctx, p->ext_values[i]);
+        }
+    }
+    /* 未知句柄（例如 wasm 侧伪造的引用）安全降级为 nullref。 */
+    return JS_NULL;
+}
+
+static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn, JSValueConst owner)
+{
+    if (!fn) return 0;
+    qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_get(ctx);
+    if (!p) return -1;
+    for (uint32_t i = 0; i < p->fn_len; i++) {
+        if (p->fn_funcs[i] == fn) return 0;
+    }
+    if (p->fn_len == p->fn_cap) {
+        uint32_t ncap = p->fn_cap ? p->fn_cap * 2 : 16;
+        IM3Function *nf = js_realloc(ctx, p->fn_funcs, (size_t)ncap * sizeof(IM3Function));
+        if (!nf) { JS_ThrowOutOfMemory(ctx); return -1; }
+        p->fn_funcs = nf;
+        JSValue *no = js_realloc(ctx, p->fn_owners, (size_t)ncap * sizeof(JSValue));
+        if (!no) { JS_ThrowOutOfMemory(ctx); return -1; }
+        p->fn_owners = no;
+        p->fn_cap = ncap;
+    }
+    p->fn_funcs[p->fn_len] = fn;
+    p->fn_owners[p->fn_len] = JS_DupValue(ctx, owner);
+    p->fn_len++;
+    return 0;
+}
+
+static int qjs_wasm_funcref_intern(JSContext *ctx, JSValueConst val, m3ref_t *out)
+{
+    if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        *out = 0;
+        return 0;
+    }
+    qjs_wasm_exported_func_t *ef = qjs_wasm_exported_func_get(ctx, val);
+    if (!ef) return -1; /* JS_GetOpaque2 已挂 TypeError */
+    if (qjs_wasm_funcref_register(ctx, ef->function, ef->instance)) return -1;
+    *out = (m3ref_t)(uintptr_t)ef->function;
+    return 0;
+}
+
+static JSValue qjs_wasm_funcref_lookup(JSContext *ctx, m3ref_t ref)
+{
+    if (ref == 0) return JS_NULL;
+    qjs_wasm_ref_pool_t *p = qjs_wasm_ref_pool_get(ctx);
+    if (!p) return JS_EXCEPTION;
+    IM3Function fn = (IM3Function)(uintptr_t)ref;
+    JSValue owner = JS_UNDEFINED;
+    bool found = false;
+    for (uint32_t i = 0; i < p->fn_len; i++) {
+        if (p->fn_funcs[i] == fn) {
+            owner = p->fn_owners[i];
+            found = true;
+            break;
+        }
+    }
+    if (!found || JS_IsUndefined(owner)) return JS_NULL;
+    JSValue obj = qjs_wasm_exported_func_new(ctx, fn);
+    if (!JS_IsException(obj)) {
+        qjs_wasm_exported_func_t *ef = JS_GetOpaque(obj, js_wasm_func_class_id);
+        if (ef) ef->instance = JS_DupValue(ctx, owner);
+    }
     return obj;
 }
 
@@ -1052,6 +1307,18 @@ static JSValue qjs_wasm_new_module(JSContext *ctx, JSValueConst this_val, int ar
         if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
         return nx_throw_wasm_error(ctx, "CompileError", r);
     }
+    /* 按规范 Module 构造对无效模块抛 CompileError：全量编译所有函数体，
+     * 拦截解析层无法发现的函数体类型错误。 */
+    r = qjs_wasm_validate_bodies(env, m->module);
+    if (r) {
+        m3_FreeModule(m->module);
+        m->module = NULL;
+        js_free(ctx, (void*)m->data);
+        m->data = NULL;
+        JS_FreeValue(ctx, obj);
+        if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
+        return nx_throw_wasm_error(ctx, "CompileError", r);
+    }
     /* No longer need the JS ArrayBuffer reference — we have our own copy. */
     if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
     m->js_buffer = JS_UNDEFINED;
@@ -1075,7 +1342,9 @@ m3ApiRawFunction(qjs_wasm_imported_func)
     }
 
     uint64_t *retValAddr = _sp;
-    _sp += funcType->numRets;
+    for (int i = 0; i < funcType->numRets; i++) {
+        _sp += (funcType->types[i] == c_m3Type_v128) ? 2 : 1;
+    }
     int numArgs = funcType->numArgs;
 
     JSValue *args = NULL;
@@ -1090,7 +1359,7 @@ m3ApiRawFunction(qjs_wasm_imported_func)
         for (int i = 0; i < numArgs; i++) {
             u8 type = funcType->types[funcType->numRets + i];
             args[i] = nx__wasm_tojsvalue(js->ctx, type, _sp);
-            _sp++;
+            _sp += (type == c_m3Type_v128) ? 2 : 1;
         }
     }
 
@@ -1584,6 +1853,14 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
     }
     size_t exports_index = 0;
 
+    /* wasm 的 ref.func 可以引用模块内任意函数（含未导出函数与导入函数）。
+     * 预先为所有函数登记所属 instance，既保证 ref pool 保活模块生命周期，
+     * 也让 funcref 返回 JS 时能包装成可调用对象而非降级为 nullref。 */
+    for (size_t i = 0; i < instance->module->numFunctions; ++i) {
+        if (qjs_wasm_funcref_register(ctx, &instance->module->functions[i], opaque))
+            INSTANCE_EXCEPTION();
+    }
+
     for (size_t i = 0; i < instance->module->numFunctions; ++i) {
         IM3Function f = &instance->module->functions[i];
         if (f->import.moduleUtf8 && f->import.fieldUtf8) continue;
@@ -1595,6 +1872,7 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
             qjs_wasm_exported_func_t *efunc = qjs_wasm_exported_func_get(ctx, val);
             if (efunc) {
                 efunc->instance = JS_DupValue(ctx, opaque);
+                if (qjs_wasm_funcref_register(ctx, f, opaque)) INSTANCE_EXCEPTION();
             }
             JSValue item = JS_NewObject(ctx);
             JS_DefinePropertyValueStr(ctx, item, "kind", JS_NewString(ctx, "function"), JS_PROP_C_W_E);
@@ -1849,19 +2127,23 @@ static JSValue qjs_wasm_call_func(JSContext *ctx, JSValueConst this_val, int arg
     const void **valptrs = NULL;
     bool args_on_heap = false;
     enum { QJS_WASM_STACK_ARGS = 16 };
-    uint64_t stack_valbuff[QJS_WASM_STACK_ARGS];
+    /* v128 参数占 16 字节（2 个 uint64 字），故栈缓冲按 2 倍槽位预留。 */
+    uint64_t stack_valbuff[QJS_WASM_STACK_ARGS * 2];
     const void *stack_valptrs[QJS_WASM_STACK_ARGS];
 
+    uint32_t arg_slots = 0;
     if (nargs > 0) {
         if (nargs > QJS_WASM_MAX_ARGS) {
             return nx_throw_wasm_error(ctx, "RuntimeError", "Too many arguments");
         }
-        if (nargs <= QJS_WASM_STACK_ARGS) {
-            /* 热路径常见 0~16 参数：走栈缓冲，免去每次 wasm 调用的堆分配 */
+        for (uint32_t i = 0; i < nargs; i++) {
+            arg_slots += (m3_GetArgType(func, i) == c_m3Type_v128) ? 2 : 1;
+        }
+        if (arg_slots <= QJS_WASM_STACK_ARGS * 2) {
             valbuff = stack_valbuff;
             valptrs = stack_valptrs;
         } else {
-            valbuff = js_malloc(ctx, nargs * sizeof(uint64_t));
+            valbuff = js_malloc(ctx, arg_slots * sizeof(uint64_t));
             valptrs = js_malloc(ctx, nargs * sizeof(void *));
             if (!valbuff || !valptrs) {
                 js_free(ctx, valbuff);
@@ -1871,7 +2153,7 @@ static JSValue qjs_wasm_call_func(JSContext *ctx, JSValueConst this_val, int arg
             }
             args_on_heap = true;
         }
-        memset(valbuff, 0, nargs * sizeof(uint64_t));
+        memset(valbuff, 0, arg_slots * sizeof(uint64_t));
     } else {
         static uint64_t dummy_valbuff[1];
         static const void *dummy_valptrs[1];
@@ -1879,16 +2161,18 @@ static JSValue qjs_wasm_call_func(JSContext *ctx, JSValueConst this_val, int arg
         valptrs = dummy_valptrs;
     }
 
+    uint32_t slot = 0;
     for (uint32_t i = 0; i < nargs; i++) {
-        valptrs[i] = &valbuff[i];
         M3ValueType type = m3_GetArgType(func, i);
-        if (nx__wasm_towebassemblyvalue(ctx, argv[i + 1], type, &valbuff[i])) {
+        valptrs[i] = &valbuff[slot];
+        if (nx__wasm_towebassemblyvalue(ctx, argv[i + 1], type, &valbuff[slot])) {
             if (args_on_heap) {
                 js_free(ctx, valbuff);
                 js_free(ctx, valptrs);
             }
             return JS_EXCEPTION;
         }
+        slot += (type == c_m3Type_v128) ? 2 : 1;
     }
 
     /* 非 throw 版本：Table.get 产生的函数包装器可能没有 instance
@@ -1924,13 +2208,17 @@ static JSValue qjs_wasm_call_func(JSContext *ctx, JSValueConst this_val, int arg
         return nx_throw_wasm_error(ctx, "RuntimeError", "Too many return values");
     }
 
-    uint64_t stack_retbuff[QJS_WASM_STACK_ARGS];
+    uint64_t stack_retbuff[QJS_WASM_STACK_ARGS * 2];
     const void *stack_retptrs[QJS_WASM_STACK_ARGS];
     uint64_t *retbuff = stack_retbuff;
     const void **retptrs = stack_retptrs;
     bool ret_on_heap = false;
-    if (ret_count > QJS_WASM_STACK_ARGS) {
-        retbuff = js_malloc(ctx, ret_count * sizeof(uint64_t));
+    uint32_t ret_slots = 0;
+    for (int i = 0; i < ret_count; i++) {
+        ret_slots += (m3_GetRetType(func, i) == c_m3Type_v128) ? 2 : 1;
+    }
+    if (ret_slots > QJS_WASM_STACK_ARGS * 2) {
+        retbuff = js_malloc(ctx, ret_slots * sizeof(uint64_t));
         retptrs = js_malloc(ctx, ret_count * sizeof(void *));
         if (!retbuff || !retptrs) {
             js_free(ctx, retbuff);
@@ -1940,10 +2228,12 @@ static JSValue qjs_wasm_call_func(JSContext *ctx, JSValueConst this_val, int arg
         }
         ret_on_heap = true;
     }
-    memset(retbuff, 0, ret_count * sizeof(uint64_t));
+    memset(retbuff, 0, ret_slots * sizeof(uint64_t));
 
+    uint32_t ret_slot = 0;
     for (int i = 0; i < ret_count; i++) {
-        retptrs[i] = &retbuff[i];
+        retptrs[i] = &retbuff[ret_slot];
+        ret_slot += (m3_GetRetType(func, i) == c_m3Type_v128) ? 2 : 1;
     }
 
     r = m3_GetResults(func, ret_count, retptrs);
@@ -2155,8 +2445,9 @@ static JSValue qjs_wasm_table_get_impl(JSContext *ctx, qjs_wasm_table_t *data, u
         return JS_NULL;
     }
     if (data->is_externref) {
-        if (!data->values || index >= data->values_len) return JS_NULL;
-        return JS_DupValue(ctx, data->values[index]);
+        if (!data->table->funcs) return JS_NULL;
+        return qjs_wasm_externref_lookup(ctx,
+            (m3ref_t)(uintptr_t)data->table->funcs[index]);
     }
     /* funcref：优先复用 JS 侧缓存的包装器（同时持有实例引用）；wasm 代码
      * 可能改写槽位，需校验底层函数指针一致，不一致则丢弃缓存走裸指针。 */
@@ -2302,6 +2593,16 @@ static JSValue qjs_wasm_table_new(JSContext *ctx, JSValueConst this_val, int arg
         JS_FreeValue(ctx, obj);
         return JS_EXCEPTION;
     }
+    if (is_externref && initial > 0) {
+        m3ref_t fill_ref;
+        if (qjs_wasm_externref_intern(ctx, fill, &fill_ref)) {
+            JS_FreeValue(ctx, obj);
+            return JS_EXCEPTION;
+        }
+        for (u32 i = 0; i < initial; i++) {
+            data->table->funcs[i] = (IM3Function)(uintptr_t)fill_ref;
+        }
+    }
 
     return obj;
 }
@@ -2322,7 +2623,8 @@ static JSValue qjs_wasm_table_grow(JSContext *ctx, JSValueConst this_val, int ar
         return JS_EXCEPTION;
     }
 
-    JSValue prevSize = JS_NewUint32(ctx, data->table->info.curSize);
+    u32 old_size = data->table->info.curSize;
+    JSValue prevSize = JS_NewUint32(ctx, old_size);
     if (delta > 0) {
         u64 total = (u64)data->table->info.curSize + (u64)delta;
         if (total > data->table->info.maxSize || total > UINT32_MAX) {
@@ -2340,6 +2642,16 @@ static JSValue qjs_wasm_table_grow(JSContext *ctx, JSValueConst this_val, int ar
         if (!qjs_wasm_table_ensure_values(ctx, data, data->table->info.curSize, fill)) {
             JS_FreeValue(ctx, prevSize);
             return JS_EXCEPTION;
+        }
+        if (data->is_externref) {
+            m3ref_t fill_ref;
+            if (qjs_wasm_externref_intern(ctx, fill, &fill_ref)) {
+                JS_FreeValue(ctx, prevSize);
+                return JS_EXCEPTION;
+            }
+            for (u32 i = old_size; i < data->table->info.curSize; i++) {
+                data->table->funcs[i] = (IM3Function)(uintptr_t)fill_ref;
+            }
         }
     }
     return prevSize;
@@ -2366,6 +2678,11 @@ static JSValue qjs_wasm_table_set(JSContext *ctx, JSValueConst this_val, int arg
         if (!qjs_wasm_table_ensure_values(ctx, data, size, JS_NULL)) {
             return JS_EXCEPTION;
         }
+        m3ref_t ref;
+        if (qjs_wasm_externref_intern(ctx, argv[1], &ref)) {
+            return JS_EXCEPTION;
+        }
+        data->table->funcs[index] = (IM3Function)(uintptr_t)ref;
         JS_FreeValue(ctx, data->values[index]);
         data->values[index] = JS_DupValue(ctx, argv[1]);
         return JS_UNDEFINED;
@@ -2415,6 +2732,26 @@ static JSValue qjs_wasm_init_table_class(JSContext *ctx, JSValueConst this_val, 
     return JS_UNDEFINED;
 }
 
+/* 按规范做全量校验：除解析外还需编译所有函数体，否则函数体内的类型
+ * 不匹配（如 i32 写入 funcref 表、call_ref 类型错误）会被漏检。编译只在
+ * scratch runtime 的 compilation 上下文中进行：不执行、不解析导入。
+ * 成功后重置 f->compiled —— 编译产物属于 scratch，绝不能泄漏给模块；
+ * 元数据（槽位布局等）保留，实例创建时用真实 runtime 重新编译。 */
+static M3Result qjs_wasm_validate_bodies(IM3Environment env, IM3Module module)
+{
+    IM3Runtime scratch = m3_NewRuntime(env, 64 * 1024, NULL);
+    if (!scratch) return "validation runtime allocation failed";
+    module->runtime = scratch;
+    M3Result r = m3_CompileModule(module);
+    if (!r) {
+        for (u32 i = 0; i < module->numFunctions; ++i)
+            module->functions[i].compiled = NULL;
+    }
+    module->runtime = NULL;
+    m3_FreeRuntime(scratch);
+    return r;
+}
+
 static JSValue qjs_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
     IM3Environment env = qjs_wasm_env(ctx);
@@ -2433,8 +2770,9 @@ static JSValue qjs_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc
     IM3Module module = NULL;
     M3Result r = m3_ParseModule(env, &module, (uint8_t *)view.start, view.length);
     if (r) return JS_FALSE;
+    r = qjs_wasm_validate_bodies(env, module);
     m3_FreeModule(module);
-    return JS_TRUE;
+    return r ? JS_FALSE : JS_TRUE;
 }
 
 /* Read a LEB128 unsigned integer from buf, advancing pos */
@@ -2511,8 +2849,15 @@ static JSValue qjs_wasm_module_custom_sections(JSContext *ctx, JSValueConst this
 
 /* --- Init function list --- */
 
+static JSValue qjs_wasm_is_func_ref(JSContext *ctx, JSValueConst this_val,
+                                    int argc, JSValueConst *argv)
+{
+    return JS_NewBool(ctx, JS_GetOpaque(argv[0], js_wasm_func_class_id) != NULL);
+}
+
 static const JSCFunctionListEntry init_function_list[] = {
     JS_CFUNC_DEF("wasmCallFunc", 1, qjs_wasm_call_func),
+    JS_CFUNC_DEF("wasmIsFuncRef", 1, qjs_wasm_is_func_ref),
     JS_CFUNC_DEF("wasmMemNew", 1, qjs_wasm_memory_new),
     JS_CFUNC_DEF("wasmInitMemory", 1, qjs_wasm_init_memory_class),
     JS_CFUNC_DEF("wasmTableNew", 2, qjs_wasm_table_new),
@@ -2554,20 +2899,22 @@ static const char* wasm_js_source =
 "Object.defineProperty(LinkError.prototype,'name',{value:'LinkError'});"
 "function toWasmError(e){if(e&&e instanceof Error&&'wasmError'in e){switch(e.wasmError){case'CompileError':return new CompileError(e.message);case'LinkError':return new LinkError(e.message);case'RuntimeError':return new RuntimeError(e.message)}}return e}"
 "const globalInternalsMap=new WeakMap();"
-"class Global{constructor(descriptor,value){if(typeof descriptor!=='object'||descriptor===null)throw new TypeError('WebAssembly.Global(): Argument 0 must be a global descriptor');const type=descriptor.value;if(type!=='i32'&&type!=='i64'&&type!=='f32'&&type!=='f64')throw new TypeError('WebAssembly.Global(): Invalid value type');const mutable=Boolean(descriptor.mutable);let v=value===undefined?(type==='i64'?0n:0):value;if(type==='i64'){if(typeof v!=='bigint')throw new TypeError('WebAssembly.Global(): i64 value must be a BigInt')}else{if(typeof v==='bigint')throw new TypeError('WebAssembly.Global(): value must be a Number');v=Number(v)}globalInternalsMap.set(this,{descriptor,type,mutable,value:v,opaque:null})}"
+"class Global{constructor(descriptor,value){if(typeof descriptor!=='object'||descriptor===null)throw new TypeError('WebAssembly.Global(): Argument 0 must be a global descriptor');const type=descriptor.value;if(type!=='i32'&&type!=='i64'&&type!=='f32'&&type!=='f64'&&type!=='funcref'&&type!=='externref'&&type!=='v128')throw new TypeError('WebAssembly.Global(): Invalid value type');const mutable=Boolean(descriptor.mutable);let v=value===undefined?(type==='i64'?0n:(type==='v128'?new Uint8Array(16):(type==='funcref'||type==='externref'?null:0))):value;if(type==='i64'){if(typeof v!=='bigint')throw new TypeError('WebAssembly.Global(): i64 value must be a BigInt')}else if(type==='i32'||type==='f32'||type==='f64'){if(typeof v==='bigint')throw new TypeError('WebAssembly.Global(): value must be a Number');v=Number(v)}globalInternalsMap.set(this,{descriptor,type,mutable,value:v,opaque:null})}"
 "get value(){const i=globalInternalsMap.get(this);return i.opaque?wasm.wasmGlobalGet(i.opaque):i.value}"
-"set value(v){const i=globalInternalsMap.get(this);if(!i.mutable)throw new TypeError('WebAssembly.Global.set(): Cannot set value of an immutable global');if(i.type==='i64'){if(typeof v!=='bigint')throw new TypeError('WebAssembly.Global.set(): i64 value must be a BigInt')}else{if(typeof v==='bigint')throw new TypeError('WebAssembly.Global.set(): value must be a Number');v=Number(v)}if(i.opaque){wasm.wasmGlobalSet(i.opaque,v)}else{i.value=v}}"
+"set value(v){const i=globalInternalsMap.get(this);if(!i.mutable)throw new TypeError('WebAssembly.Global.set(): Cannot set value of an immutable global');if(i.type==='i64'){if(typeof v!=='bigint')throw new TypeError('WebAssembly.Global.set(): i64 value must be a BigInt')}else if(i.type==='i32'||i.type==='f32'||i.type==='f64'){if(typeof v==='bigint')throw new TypeError('WebAssembly.Global.set(): value must be a Number');v=Number(v)}if(i.opaque){wasm.wasmGlobalSet(i.opaque,v)}else{i.value=v}}"
 "valueOf(){return this.value}}"
 "function bindGlobal(g,opaque){const i=globalInternalsMap.get(g);if(!i)throw new Error('No internal state for Global');if(opaque!==undefined){i.opaque=opaque}else if(!i.opaque){i.opaque=wasm.wasmNewGlobal()}return i.opaque}"
 "function unwrapImports(importObject={}){const result=[];for(const[moduleName,moduleImports]of Object.entries(importObject)){if(!moduleImports||typeof moduleImports!=='object')continue;for(const[name,v]of Object.entries(moduleImports)){let val;let initialValue;let kind;if(typeof v==='function'){kind='function';val=v}else if(v instanceof Global){kind='global';initialValue=v.value;val=bindGlobal(v)}else if(typeof v==='number'||typeof v==='bigint'){kind='global';initialValue=v;val=v}else if(v instanceof Memory){kind='memory';val=v}else if(v instanceof Table){kind='table';val=v}else{throw new LinkError('Unsupported import type for\"'+moduleName+'.'+name+'\"')}result.push({module:moduleName,name,kind,val,i:initialValue})}}return result}"
 "function wrapExports(ex){const e=Object.create(null);for(const v of ex){if(v.kind==='function'){const fn=callFunc.bind(null,v.val);funcInternalsMap.set(fn,v.val);Object.defineProperty(fn,'name',{value:v.name});e[v.name]=fn}else if(v.kind==='global'){const g=new Global({value:v.type,mutable:v.mutable});bindGlobal(g,v.val);e[v.name]=g}else if(v.kind==='memory'){e[v.name]=proto(v.val,Memory)}else if(v.kind==='table'){e[v.name]=proto(v.val,Table)}else{throw new LinkError('Unsupported export type');}}return Object.freeze(e)}"
 "const instanceInternalsMap=new WeakMap();"
 "class Instance{constructor(moduleObject,importObject){const modInternal=moduleInternalsMap.get(moduleObject);if(!modInternal)throw new TypeError('Argument 0 must be a WebAssembly.Module');let opaque,exp;try{[opaque,exp]=wasm.wasmNewInstance(modInternal.opaque,unwrapImports(importObject),)}catch(err){throw toWasmError(err)}instanceInternalsMap.set(this,{module:moduleObject,opaque});this.exports=wrapExports(exp)}}"
-"function callFunc(func,...args){try{return wasm.wasmCallFunc(func,...args)}catch(err){throw toWasmError(err);}}"
+/* funcref 双向适配：JS API 层对外暴露 callFunc.bind 的函数，
+ * C 层只识别 WebAssembly.Function opaque；传参时解包、返回时重新包装。 */
+"function wrapFuncRef(v){if(v&&wasm.wasmIsFuncRef(v)){const fn=callFunc.bind(null,v);funcInternalsMap.set(fn,v);return fn}return v}"
+"function callFunc(func,...args){try{const mapped=args.map(a=>{const v=funcInternalsMap.get(a);return v===undefined?a:v});const r=wasm.wasmCallFunc(func,...mapped);if(Array.isArray(r))return r.map(wrapFuncRef);return wrapFuncRef(r)}catch(err){throw toWasmError(err);}}"
 "class Memory{constructor(descriptor){return proto(wasm.wasmMemNew(descriptor),Memory)}}"
 "wasm.wasmInitMemory(Memory);"
 "const moduleInternalsMap=new WeakMap();"
-"const funcInternalsMap=new WeakMap();"
 "class Module{constructor(bytes){const buffer=bufferSourceToArrayBuffer(bytes);let opaque;try{opaque=wasm.wasmNewModule(buffer)}catch(err){throw toWasmError(err)}moduleInternalsMap.set(this,{buffer,opaque,})}"
 "static customSections(moduleObject,sectionName){const i=moduleInternalsMap.get(moduleObject);if(!i)throw new TypeError('Argument 0 must be a WebAssembly.Module');if(typeof sectionName!=='string')throw new TypeError('Argument 1 must be a string');return wasm.wasmModuleCustomSections(i.opaque,sectionName)}"
 "static exports(moduleObject){const i=moduleInternalsMap.get(moduleObject);if(!i)throw new TypeError('Argument 0 must be a WebAssembly.Module');return wasm.wasmModuleExports(i.opaque)}"
@@ -2579,7 +2926,9 @@ static const char* wasm_js_source =
 "class Table{constructor(descriptor,value){return proto(wasm.wasmTableNew(descriptor,value),Table)}}"
 "Object.defineProperty(Table.prototype,Symbol.toStringTag,{value:'WebAssembly.Table'});"
 "wasm.wasmInitTable(Table);"
-"Object.defineProperty(Table.prototype,'get',{value:function(index){const v=wasm.wasmTableGet(this,index);if(wasm.wasmTableKind(this)===1)return v;if(!v)return null;const fn=callFunc.bind(null,v);funcInternalsMap.set(fn,v);return fn},writable:true,configurable:true,enumerable:true,});"
+/* funcInternalsMap 需在 callFunc 之前声明，供参数解包与返回值包装共享 */
+"const funcInternalsMap=new WeakMap();"
+"Object.defineProperty(Table.prototype,'get',{value:function(index){const v=wasm.wasmTableGet(this,index);if(wasm.wasmTableKind(this)===1)return v;if(!v)return null;return wrapFuncRef(v)},writable:true,configurable:true,enumerable:true,});"
 "Object.defineProperty(Table.prototype,'set',{value:function(index,value){const v=value===null||value===undefined?value:funcInternalsMap.get(value);return wasm.wasmTableSet(this,index,v===undefined?value:v)},writable:true,configurable:true,enumerable:true,});"
 "async function compile(bytes){return new Module(bytes)}"
 "async function compileStreaming(source){const res=await source;if(!(res instanceof Response))throw new TypeError('WebAssembly.compileStreaming requires a Response object or a promise resolving to one');if(!res.ok)throw new TypeError('WebAssembly.compileStreaming failed: HTTP status code '+res.status);const ct=res.headers&&typeof res.headers.get==='function'?res.headers.get('content-type'):null;if(!ct||String(ct).trim().toLowerCase()!=='application/wasm')throw new TypeError('WebAssembly.compileStreaming requires content type application/wasm, got '+ct);const buf=await res.arrayBuffer();return compile(buf)}"

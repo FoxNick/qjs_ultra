@@ -874,7 +874,8 @@ static JSValue qjs_ch_find(JSContext *ctx, JSValueConst this_val,
                             size_t nc = (col.cap + 8) * 2;
                             lxb_dom_node_t **nn = (lxb_dom_node_t **)realloc(col.nodes,
                                                 nc * sizeof(lxb_dom_node_t *));
-                            if (!nn) { if (!sub_borrowed) free(sub); free(clean_sel); free(col.nodes); return JS_EXCEPTION; }
+                            if (!nn) { if (!sub_borrowed) free(sub); free(clean_sel); free(col.nodes);
+                                JS_ThrowOutOfMemory(ctx); return JS_EXCEPTION; }
                             col.nodes = nn; col.cap = nc;
                         }
                         col.nodes[col.count++] = sub[j];
@@ -929,7 +930,8 @@ static JSValue qjs_ch_find(JSContext *ctx, JSValueConst this_val,
                 size_t nc = (col.cap + 8) * 2;
                 lxb_dom_node_t **nn = (lxb_dom_node_t **)realloc(col.nodes,
                                     nc * sizeof(lxb_dom_node_t *));
-                if (!nn) { free(sub.nodes); free(col.nodes); return JS_EXCEPTION; }
+                if (!nn) { free(sub.nodes); free(col.nodes);
+                    JS_ThrowOutOfMemory(ctx); return JS_EXCEPTION; }
                 col.nodes = nn; col.cap = nc;
             }
             col.nodes[col.count++] = sub.nodes[j];

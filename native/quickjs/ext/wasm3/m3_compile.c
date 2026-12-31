@@ -1621,7 +1621,13 @@ static M3Result Compile_Call(IM3Compilation o, m3opcode_t i_opcode) {
       m3log(compile, d_indent " (func= [%d] '%s'; args= %d)",
             get_indention_string(o), functionIndex,
             m3_GetFunctionName(function), function->funcType->numArgs);
-      if (function->module) {
+      /* function->module is set once the import has been linked (real
+       * instantiation compiles only after linking). During eager
+       * validation compiles (WebAssembly.Module / validate) imports are
+       * not yet linked: import info is present instead, and the emitted
+       * code is discarded afterwards, so treat both as callable to keep
+       * type-checking the call site. */
+      if (function->module || function->import.moduleUtf8) {
         u16 slotTop;
         _(CompileCallArgsAndReturn(o, &slotTop, function->funcType, false));
 
@@ -1661,6 +1667,11 @@ static M3Result Compile_CallIndirect(IM3Compilation o, m3opcode_t i_opcode) {
 
     _throwif("function call type index out of range",
              typeIndex >= o->module->numFuncTypes);
+    _throwif("table index out of range", tableIndex >= o->module->numTables);
+    M3TableInfo *tableInfo = tableIndex == 0
+                                 ? &o->module->tableInfo
+                                 : &o->module->extraTableInfo[tableIndex - 1];
+    _throwif(m3Err_wasmMalformed, tableInfo->elemTy != kFuncRef);
 
     if (IsStackTopInRegister(o)) _(PreserveRegisterIfOccupied(o, c_m3Type_i32));
 
@@ -1673,7 +1684,35 @@ static M3Result Compile_CallIndirect(IM3Compilation o, m3opcode_t i_opcode) {
     _(EmitOp(o, op_CallIndirect));
     EmitSlotOffset(o, tableIndexSlot);
     EmitPointer(o, o->module);
+    EmitConstant32(o, tableIndex);
     EmitPointer(o, type);  // TODO: unify all types in M3Environment
+    EmitSlotOffset(o, execTop);
+  }
+_catch:
+  return result;
+}
+
+static M3Result Compile_CallRef(IM3Compilation o, m3opcode_t i_opcode) {
+  _try {
+    u32 typeIndex;
+    _(ReadLEB_u32(&typeIndex, &o->wasm, o->wasmEnd));
+
+    _throwif("function call type index out of range",
+             typeIndex >= o->module->numFuncTypes);
+    _throwif(m3Err_wasmMalformed,
+             GetStackTopType(o) != c_m3Type_funcref);
+
+    // funcref never lives in a scalar register, so its slot is stable across
+    // CompileCallArgsAndReturn (which pops the reference and lays out args).
+    u16 refSlot = GetStackTopSlotNumber(o);
+
+    u16 execTop;
+    IM3FuncType type = o->module->funcTypes[typeIndex];
+    _(CompileCallArgsAndReturn(o, &execTop, type, true));
+
+    _(EmitOp(o, op_CallRef));
+    EmitSlotOffset(o, refSlot);
+    EmitPointer(o, type);
     EmitSlotOffset(o, execTop);
   }
 _catch:
@@ -2242,10 +2281,26 @@ _catch:
   return result;
 }
 
+/* Multi-table helpers: table immediates are bounds-checked at compile time and
+ * ref-typed operands are validated against the target table's element type, so
+ * a malformed module can never inject a scalar into a funcref table (which a
+ * later call_ref would dereference unchecked). */
+static M3TableInfo *GetTableInfoFor(IM3Compilation o, u32 tableIndex) {
+  return tableIndex == 0 ? &o->module->tableInfo
+                         : &o->module->extraTableInfo[tableIndex - 1];
+}
+
+static u8 TableRefTypeFor(IM3Compilation o, u32 tableIndex) {
+  M3TableInfo *ti = GetTableInfoFor(o, tableIndex);
+  return ti->elemTy == kExternRef ? c_m3Type_externref : c_m3Type_funcref;
+}
+
 static M3Result Compile_TableGet(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
 
   _(SpillTopToSlots(o, 1));
   _(EmitOp(o, op_TblGet));
@@ -2253,8 +2308,7 @@ static M3Result Compile_TableGet(IM3Compilation o, m3opcode_t i_opcode) {
   EmitConstant32(o, tableIndex);
   EmitSlotOffset(o, GetStackTopSlotNumber(o));
   _(Pop(o));
-  _(PushAllocatedSlotAndEmit(o, o->module->tableInfo.elemTy == kExternRef
-                              ? c_m3Type_externref : c_m3Type_funcref));
+  _(PushAllocatedSlotAndEmit(o, TableRefTypeFor(o, tableIndex)));
 _catch:
   return result;
 }
@@ -2263,6 +2317,10 @@ static M3Result Compile_TableSet(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed, GetStackTypeFromTop(o, 1) != c_m3Type_i32);
+  _throwif(m3Err_wasmMalformed,
+           GetStackTopType(o) != TableRefTypeFor(o, tableIndex));
 
   _(SpillTopToSlots(o, 2));
   _(EmitOp(o, op_TblSet));
@@ -2291,10 +2349,15 @@ static M3Result Compile_TableGrow(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
+  _throwif(m3Err_wasmMalformed,
+           GetStackTypeFromTop(o, 1) != TableRefTypeFor(o, tableIndex));
 
   _(SpillTopToSlots(o, 2));
   _(EmitOp(o, op_TblGrow));
   EmitPointer(o, o->module);
+  EmitConstant32(o, tableIndex);
   EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // delta
   EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // init ref
   _(PushRegister(o, c_m3Type_i32));
@@ -2306,10 +2369,16 @@ static M3Result Compile_TableFill(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
+  _throwif(m3Err_wasmMalformed,
+           GetStackTypeFromTop(o, 1) != TableRefTypeFor(o, tableIndex));
+  _throwif(m3Err_wasmMalformed, GetStackTypeFromTop(o, 2) != c_m3Type_i32);
 
   _(SpillTopToSlots(o, 3));
   _(EmitOp(o, op_TblFill));
   EmitPointer(o, o->module);
+  EmitConstant32(o, tableIndex);
   EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // n
   EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // val
   EmitSlotOffset(o, GetStackTopSlotNumber(o)); _(Pop(o));  // i
@@ -2322,6 +2391,10 @@ static M3Result Compile_TableCopy(IM3Compilation o, m3opcode_t i_opcode) {
   u32 dstIdx, srcIdx;
   _(ReadLEB_u32(&dstIdx, &o->wasm, o->wasmEnd));
   _(ReadLEB_u32(&srcIdx, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range",
+           dstIdx >= o->module->numTables || srcIdx >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed,
+           TableRefTypeFor(o, dstIdx) != TableRefTypeFor(o, srcIdx));
   _(SpillTopToSlots(o, 3));
   _(EmitOp(o, op_TblCopy));
   EmitPointer(o, o->module);
@@ -2337,8 +2410,12 @@ _catch:
 static M3Result Compile_TableInit(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIdx, elemIdx;
-  _(ReadLEB_u32(&tableIdx, &o->wasm, o->wasmEnd));
+  /* Binary format: 0xFC 0x0C y:elemidx x:tableidx — the element index comes
+   * first, the table index second (text syntax is the reverse). */
   _(ReadLEB_u32(&elemIdx, &o->wasm, o->wasmEnd));
+  _(ReadLEB_u32(&tableIdx, &o->wasm, o->wasmEnd));
+  _throwif("table index out of range", tableIdx >= o->module->numTables);
+  _throwif(m3Err_wasmMalformed, elemIdx >= o->module->numElementSegments);
 
   _(SpillTopToSlots(o, 3));
   _(EmitOp(o, op_TblInit));
@@ -2358,6 +2435,7 @@ static M3Result Compile_ElemDrop(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 elemIdx;
   _(ReadLEB_u32(&elemIdx, &o->wasm, o->wasmEnd));
+  _throwif(m3Err_wasmMalformed, elemIdx >= o->module->numElementSegments);
   _(EmitOp(o, op_ElemDrop));
   EmitPointer(o, o->module);
 
@@ -2396,12 +2474,14 @@ const M3OpInfo c_operations[] = {
     M3OP("return_call_indirect", 0, any, d_emptyOpList,
          Compile_CallIndirect),  // 0x13
 
-    M3OP_RESERVED,
-    M3OP_RESERVED,  // 0x14...
-    M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,
-    M3OP_RESERVED,  // ...0x19
+    M3OP("call_ref", 0, any, d_emptyOpList,
+         Compile_CallRef),  // 0x14 (typed function references)
+    M3OP("return_call_ref", 0, any, d_emptyOpList,
+         Compile_CallRef),  // 0x15 (tail-call optimization TODO)
+    M3OP_RESERVED,            // 0x16
+    M3OP_RESERVED,            // 0x17
+    M3OP_RESERVED,            // 0x18
+    M3OP_RESERVED,            // 0x19
 
     M3OP("drop", -1, none, d_emptyOpList, Compile_Drop),     // 0x1a
     M3OP("select", -2, any, d_emptyOpList, Compile_Select),  // 0x1b

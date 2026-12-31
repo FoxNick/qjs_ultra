@@ -801,6 +801,249 @@ test('regression: WebAssembly 导出 global 实时读写 / customSections', func
     eq(WebAssembly.Module.customSections(new WebAssembly.Module(cmod), 'bar').length, 0, 'missing custom section');
 });
 
+test('WebCrypto: randomUUID / AES-KW / wrapKey / unwrapKey', function () {
+    var s = crypto.subtle;
+    var hex = function (ab) {
+        var u = new Uint8Array(ab), out = '';
+        for (var i = 0; i < u.length; i++) {
+            out += ('0' + u[i].toString(16)).slice(-2);
+        }
+        return out;
+    };
+    var unhex = function (str) {
+        var u = new Uint8Array(str.length / 2);
+        for (var i = 0; i < u.length; i++) {
+            u[i] = parseInt(str.substr(i * 2, 2), 16);
+        }
+        return u.buffer;
+    };
+
+    var u1 = crypto.randomUUID(), u2 = crypto.randomUUID();
+    ok(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u1),
+       'randomUUID v4 format');
+    ok(u1 !== u2, 'randomUUID uniqueness');
+
+    /* RFC 3394 / NIST SP 800-38F AES-128-KW vector. */
+    var kek = unhex('000102030405060708090A0B0C0D0E0F');
+    var kd = unhex('00112233445566778899AABBCCDDEEFF');
+    var kwKey = s.importKey('raw', kek, 'AES-KW', false,
+                            ['encrypt', 'decrypt', 'wrapKey', 'unwrapKey']);
+    var ct = s.encrypt('AES-KW', kwKey, kd);
+    eq(hex(ct), '1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5', 'AES-KW RFC3394 encrypt');
+    eq(hex(s.decrypt('AES-KW', kwKey, ct)), hex(kd), 'AES-KW RFC3394 decrypt');
+
+    var gcm = s.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt', 'decrypt']);
+    var orig = s.exportKey('raw', gcm);
+    var wrapped = s.wrapKey('raw', gcm, kwKey, 'AES-KW');
+    eq(hex(wrapped), hex(s.encrypt('AES-KW', kwKey, orig)), 'wrapKey raw via AES-KW');
+    var restored = s.unwrapKey('raw', wrapped, kwKey, 'AES-KW',
+                               { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']);
+    eq(hex(s.exportKey('raw', restored)), hex(orig), 'unwrapKey raw roundtrip');
+
+    var gcmKek = s.generateKey({ name: 'AES-GCM', length: 256 }, true, ['wrapKey', 'unwrapKey']);
+    var iv = crypto.getRandomValues(new Uint8Array(12));
+    var wjwk = s.wrapKey('jwk', gcm, gcmKek, { name: 'AES-GCM', iv: iv });
+    var rjwk = s.unwrapKey('jwk', wjwk, gcmKek, { name: 'AES-GCM', iv: iv },
+                           { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']);
+    eq(hex(s.exportKey('raw', rjwk)), hex(orig), 'wrapKey/unwrapKey jwk roundtrip');
+
+    var kw256 = s.generateKey({ name: 'AES-KW', length: 256 }, true, ['wrapKey', 'unwrapKey']);
+    var w2 = s.wrapKey('raw', gcm, kw256, 'AES-KW');
+    var r2 = s.unwrapKey('raw', w2, kw256, 'AES-KW',
+                         { name: 'AES-GCM' }, true, ['encrypt', 'decrypt']);
+    eq(hex(s.exportKey('raw', r2)), hex(orig), 'AES-256-KW wrapKey/unwrapKey');
+    var giv = crypto.getRandomValues(new Uint8Array(12));
+    var c2 = s.encrypt({ name: 'AES-GCM', iv: giv }, r2, new TextEncoder().encode('hello'));
+    eq(new TextDecoder().decode(s.decrypt({ name: 'AES-GCM', iv: giv }, gcm, c2)),
+       'hello', 'unwrapped key decrypts');
+});
+
+test('WebAssembly: funcref / externref / v128 双向直通', function () {
+    var load = function (b64) {
+        return new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(b64, 'base64')));
+    };
+    var ext = load('AGFzbQEAAAABIgZgAW8Bb2AAAW9gAW8AYAJ/bwBgAX8Bb2AEf297cAN7b38DBwYAAQIDBAUEBQFvAQQIBgYBbwHQbwsHMwgFaWRyZWYAAARnZXRnAAEEc2V0ZwACBHRzZXQAAwR0Z2V0AAQDbWl4AAUBZwMAAXQBAAorBgQAIAALBAAjAAsGACAAJAALCAAgACABJgALBgAgACUACwgAIAIgASAACw==').exports;
+    var fnc = load('AGFzbQEAAAABDgNgAAF/YAFwAXBgAAFwAwQDAAECBxgDAWYAAAVpZHJlZgABCG1ha2VfcmVmAAIKEQMFAEHNAAsEACAACwQA0gAL').exports;
+
+    var obj = { tag: 'wasm-externref', arr: [1, 2, 3] };
+    eq(ext.idref(obj), obj, 'externref object identity');
+    eq(ext.idref('str'), 'str', 'externref string');
+    eq(ext.idref(42), 42, 'externref number');
+    eq(ext.idref(null), null, 'externref null');
+    eq(ext.idref(undefined), null, 'externref undefined -> null');
+
+    var g = new WebAssembly.Global({ value: 'externref', mutable: true }, obj);
+    eq(g.value, obj, 'externref Global initial');
+    g.value = { from: 'js' };
+    eq(g.value.from, 'js', 'externref Global set');
+    eq(ext.g.value, null, 'module externref global initial');
+    ext.g.value = obj;
+    eq(ext.getg(), obj, 'wasm reads JS externref global');
+    var fromWasm = { from: 'wasm' };
+    ext.setg(fromWasm);
+    eq(ext.g.value, fromWasm, 'JS Global sees wasm externref write');
+
+    var t = ext.t;
+    eq(t.length, 4, 'externref table length');
+    var tval = { slot: 2 };
+    t.set(2, tval);
+    eq(ext.tget(2), tval, 'wasm table.get sees JS Table.set');
+    var twasm = { slot: 1 };
+    ext.tset(1, twasm);
+    eq(t.get(1), twasm, 'JS Table.get sees wasm table.set');
+    eq(t.grow(2, { fill: true }), 4, 'externref Table.grow');
+    eq(ext.tget(5).fill, true, 'wasm sees externref Table.grow fill');
+
+    eq(fnc.idref(null), null, 'funcref null');
+    eq(fnc.idref(undefined), null, 'funcref undefined -> null');
+    var rf = fnc.make_ref();
+    eq(typeof rf, 'function', 'ref.func returns callable');
+    eq(rf(), 77, 'wasm ref.func invocation');
+    eq(fnc.idref(rf)(), 77, 'funcref param round-trip');
+
+    var v = new Uint8Array([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]);
+    var out = ext.mix(0x2a, obj, v, rf);
+    eq(out.length, 3, 'multi-value result count');
+    eq(out[0].length, 16, 'v128 return size');
+    var same = true;
+    for (var i = 0; i < 16; i++) if (out[0][i] !== v[i]) same = false;
+    ok(same, 'v128 16-byte round-trip');
+    eq(out[1], obj, 'externref after v128 return');
+    eq(out[2], 0x2a, 'i32 after v128+externref returns');
+});
+
+test('WebAssembly: 指令层 call_ref / return_call_ref / select_t / ref.is_null', function () {
+    var A = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABGgVgAAF/YAFwAX9gAX8Bf2AAAXBgA29vfwFvAwsKAAABAQEDAwIBBAdXCAhjYWxsX3JlZgACDHJldF9jYWxsX3JlZgADCW51bGxfY2FsbAAEBW1ha2UwAAUFbWFrZTEABgdpc19udWxsAAgGaWRfaTMyAAcKc2VsZWN0X2V4dAAJCkIKBABBKgsFAEHjAAsGACAAFAALBgAgABUACwYA0HAUAAsEANIACwQA0gELBAAgAAsFACAA0QsLACAAIAEgAhwBbws=', 'base64'))).exports;
+    var m0 = A.make0(), m1 = A.make1();
+    eq(typeof m0, 'function', 'ref.func on unexported function yields callable');
+    eq(A.call_ref(m0), 42, 'call_ref on ref.func 0');
+    eq(A.call_ref(m1), 99, 'call_ref on ref.func 1');
+    eq(A.ret_call_ref(m0), 42, 'return_call_ref on ref.func 0');
+    eq(A.ret_call_ref(m1), 99, 'return_call_ref on ref.func 1');
+    eq(A.is_null(null), 1, 'ref.is_null on null funcref');
+    eq(A.is_null(m0), 0, 'ref.is_null on non-null funcref');
+    throws(function () { A.null_call(null); }, 'call_ref on null funcref traps');
+    throws(function () { A.call_ref(A.id_i32); }, 'call_ref type mismatch traps');
+    var o1 = { tag: 1 }, o2 = { tag: 2 };
+    eq(A.select_ext(o1, o2, 1), o1, 'select_t externref true');
+    eq(A.select_ext(o1, o2, 0), o2, 'select_t externref false');
+});
+
+test('WebAssembly: 指令层元素段 expr / table.init / externref / 多表路由', function () {
+    var B = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDwNgAAF/YAF/AXBgAX8BfwMFBAICAQIEBAFwAAIHFwMIY2FsbF9pbmQAAwR0Z2V0AAIBdAEACRECBEEACwLSAAvSAQsHAdIACwoiBAcAIAAaQQcLBwAgABpBDQsGACAAJQALCQAgACAAEQIACw==', 'base64'))).exports;
+    eq(B.call_ind(0), 7, 'active expr element segment (flags 4) + call_indirect');
+    eq(B.call_ind(1), 13, 'active expr element segment second entry');
+    eq(B.tget(0)(0), 7, 'table.get returns callable funcref');
+    throws(function () { B.call_ind(2); }, 'call_indirect table OOB traps');
+
+    var C = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABGAVgAX8Bb2ACf28AYAAAYAFvAX9gAX8BfwMGBQABAgMEBAQBbwADBzAGBHRnZXQAAAR0c2V0AAEJaW5pdF9kcm9wAAIHaXNfbnVsbAADBGdyb3cABAF0AQAJDgIFAtBvC9BvCwcB0G8LCjEFBgAgACUACwgAIAAgASYACw8AQQBBAEEC/AwAAPwNAAsFACAA0QsJANBvIAD8DwAL', 'base64'))).exports;
+    eq(C.t.length, 3, 'externref table initial size');
+    C.init_drop();
+    eq(C.is_null(C.tget(0)), 1, 'passive externref expr segment + table.init');
+    throws(function () { C.init_drop(); }, 'elem.drop drops passive segment');
+    var obj = { from: 'js' };
+    C.tset(1, obj);
+    eq(C.tget(1), obj, 'externref table.set / table.get round-trip');
+    eq(C.is_null(C.tget(1)), 0, 'ref.is_null on externref');
+    eq(C.grow(2), 3, 'table.grow returns previous size');
+    eq(C.t.length, 5, 'table.grow visible from JS');
+    eq(C.is_null(C.tget(4)), 1, 'table.grow fills ref.null extern');
+
+    var D = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCgJgAX8Bf2AAAX8DBQQAAAABBAcCcAABcAABBxwCB2NhbGxfdDEAAg5ncm93X2ZpbGxfY2FsbAADCRICAgBBAAsAAQAGAUEACwHSAAsKOAQIACAAGkHvAAsIACAAGkHeAQsJAEEAIAARAAELGgDQcEEB/A8BGkEA0gFBAfwRAUEAQQARAAEL', 'base64'))).exports;
+    eq(D.call_t1(0), 111, 'call_indirect on table 1 (flags 6 active expr segment)');
+    eq(D.grow_fill_call(), 222, 'table.grow 1 + table.fill 1 + call_indirect on table 1');
+    throws(function () { D.call_t1(9); }, 'call_indirect on table 1 OOB traps');
+});
+
+test('WebAssembly: 指令层 SIMD v128 算术与标量混合参数栈对齐', function () {
+    var E = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDAJgAnt7AXtgAXsBfwMDAgABBw8CA2FkZAAABWxhbmUwAAEKEwIJACAAIAH9rgELBwAgAP0bAAs=', 'base64'))).exports;
+    var a = new Uint8Array([1,0,0,0, 2,0,0,0, 3,0,0,0, 4,0,0,0]);
+    var b = new Uint8Array([10,0,0,0, 20,0,0,0, 30,0,0,0, 40,0,0,0]);
+    var sum = E.add(a, b);
+    eq(sum.length, 16, 'i32x4.add returns 16-byte v128');
+    var dv = new DataView(sum.buffer);
+    eq(dv.getInt32(0, true), 11, 'i32x4.add lane 0');
+    eq(dv.getInt32(4, true), 22, 'i32x4.add lane 1');
+    eq(dv.getInt32(8, true), 33, 'i32x4.add lane 2');
+    eq(dv.getInt32(12, true), 44, 'i32x4.add lane 3');
+    eq(E.lane0(a), 1, 'i32x4.extract_lane on (v128)->i32 signature');
+    eq(E.lane0(sum), 11, 'i32x4.extract_lane on computed v128');
+});
+
+test('WebAssembly: table 立即数校验 / table.init 段序号 / validate 全量校验', function () {
+    /* M: i32 写入 funcref 表 —— 编译层类型校验必须拒绝，否则后续
+     * call_ref 会对小整数解引用 */
+    var Mb = 'AGFzbQEAAAABBAFgAAADAgEABAQBcAACBwUBAWYAAAoKAQgAQQBBBSYACw==';
+    eq(WebAssembly.validate(Buffer.from(Mb, 'base64')), false, 'i32 table.set into funcref table rejected');
+    throws(function () { new WebAssembly.Module(Buffer.from(Mb, 'base64')); }, 'malformed table.set module throws');
+
+    /* N: 声明段(序号0) + 被动段(序号1)混合 —— table.init 的 elemIdx 是
+     * 段序号，被动段必须按序号落位；同时验证二进制编码 elemIdx 在前 */
+    var N = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBQFgAAF/AwMCAAAEBAFwAAIHBQEBZgABCQkCAwABAAEAAQAKGAIEAEEHCxEAQQBBAEEB/AwBAEEAEQAACw==', 'base64'))).exports;
+    eq(N.f(), 7, 'table.init resolves section-ordinal segment');
+
+    /* P: table.copy funcref -> externref —— 类型不匹配必须拒绝 */
+    var Pb = 'AGFzbQEAAAABBAFgAAADAgEABAcCcAACbwACBwUBAWYAAAoMAQoAQQBBAPwOAQAL';
+    eq(WebAssembly.validate(Buffer.from(Pb, 'base64')), false, 'type-mismatched table.copy rejected by validate');
+
+    /* Q: 合法 ref.func 写入 funcref 表后仍可正常 call_indirect */
+    var Q = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBQFgAAF/AwMCAAAEBAFwAAQHBQEBZgABChQCBABBBwsNAEEB0gAmAEEBEQAACw==', 'base64'))).exports;
+    eq(Q.f(), 7, 'valid funcref table.set accepted and callable');
+});
+
+test('path: join 单次转换（副作用 toString 不再溢出）', function () {
+    var flips = 0;
+    var a = { toString: function () { return 'aaa'; } };
+    var b = { toString: function () {
+        /* 第一次（计数遍）返回短串，修复前第二次（拼接遍）返回长串
+         * 会写穿 join 的预留堆缓冲 */
+        flips++;
+        return flips === 1 ? 'b' : 'b'.repeat(4096);
+    } };
+    var joined = path.join(a, b, 'c');
+    /* 修复后单次转换：b 的 toString 只调用一次（返回短串），且计数遍
+     * 与拼接遍同源，不存在写穿堆缓冲的可能 */
+    eq(flips, 1, 'join converts each argument exactly once');
+    eq(joined, 'aaa/b/c', 'join result correct');
+});
+
+test('path: relative 深 .. 组合不越界', function () {
+    var from = new Array(260).fill('..').join('/');
+    var to = '/' + 'd'.repeat(3600);
+    var rel = path.relative(from, to);
+    eq(typeof rel, 'string', 'relative returns string for adversarial input');
+    /* 260 个 ".." 归一化后 from 变 cwd，to 为 3600 字节段：
+     * 结果 = "../..​/<3600字节>"，旧实现的固定 4096 栈缓冲在此组合下溢出 */
+    eq(rel.length > 3600, true, 'long to-path fully preserved');
+    eq(rel.endsWith('d'.repeat(64)), true, 'to tail intact');
+});
+
+test('URLSearchParams: 遍历期间 mutate 不悬空（快照语义）', function () {
+    var sp = new URLSearchParams('a=1&b=2&c=3&d=4');
+    var seen = [];
+    for (var entry of sp) {
+        seen.push(entry[0] + '=' + entry[1]);
+        /* 修复前：delete 销毁迭代器正持有的 mraw 条目 → UAF */
+        sp.delete('a');
+        sp.append('z', '9');
+        sp.set('b', '22');
+    }
+    eq(seen.length, 4, 'snapshot iterates original 4 entries');
+    eq(seen[0], 'a=1', 'snapshot keeps first entry');
+    eq(seen.includes('z=9'), false, 'entries appended during iteration not visited');
+
+    var sp2 = new URLSearchParams('a=1&b=2&c=3&d=4');
+    var fk = [];
+    sp2.forEach(function (v, k) {
+        fk.push(k + ':' + v);
+        sp2.delete(k);
+        sp2.append('w', '1');
+    });
+    eq(fk.length, 4, 'forEach snapshot stable under mutation');
+    eq(fk[0], 'a:1', 'forEach first entry intact');
+    eq(sp2.has('a'), false, 'delete inside forEach still applied');
+});
+
 /* ================= 摘要 ================= */
 console.log('----------------------------------------');
 console.log('qjs_engine test_all.js: ' + __pass + ' assertions passed');

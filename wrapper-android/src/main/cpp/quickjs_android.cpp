@@ -68,7 +68,10 @@ JNIEXPORT void JNICALL
 Java_com_whl_quickjs_android_QuickJSLoader_startRedirectingStdoutStderr(JNIEnv *env, jclass clazz,
                                                                         jstring tag) {
     if (tag != nullptr) {
-        QUICKJS_TAG = env->GetStringUTFChars(tag, JNI_FALSE);
+        const char *newTag = env->GetStringUTFChars(tag, JNI_FALSE);
+        if (newTag != nullptr) {
+            QUICKJS_TAG = newTag;  /* 常驻标签：有意保留，进程级单次调用 */
+        }
     }
 
     //Start threads to show stdout and stderr in logcat.

@@ -1164,14 +1164,71 @@ static JSValue qjs_urlsp_to_string(JSContext *ctx, JSValueConst this_val, int ar
 /* ------------------------------------------------------------------ */
 
 typedef struct {
-    lxb_url_search_entry_t *current;
+    /* 迭代开始时的条目快照（strdup 拷贝，由迭代器自持）。
+     * 旧实现直接持 sp->first 链表裸指针：JS 在遍历期间 append/delete/set
+     * 会销毁或重建 mraw 条目，entry->next 解引用即 UAF。快照化后迭代器
+     * 与 sp 生命周期解耦（语义：遍历视图 = 开始时的列表）。 */
+    char **names;
+    char **values;
+    size_t count;
+    size_t idx;
     int mode; /* 0: entries, 1: keys, 2: values */
 } qjs_urlsp_iter_state_t;
+
+/* 把当前条目列表快照成独立拷贝。成功返回 0 并填充 *out_*；失败返回 -1。
+ * strings/closer 由调用方按 qjs_urlsp_snapshot_free 语义释放。 */
+static int qjs_urlsp_snapshot(JSContext *ctx, qjs_urlsp_obj_t *s,
+                              char ***out_names, char ***out_values,
+                              size_t *out_count) {
+    size_t count = (size_t)s->sp->length;
+    char **names = (char **)malloc(sizeof(char *) * (count ? count : 1));
+    char **values = (char **)malloc(sizeof(char *) * (count ? count : 1));
+    if (!names || !values) {
+        free(names);
+        free(values);
+        JS_ThrowOutOfMemory(ctx);
+        return -1;
+    }
+    size_t n = 0;
+    for (lxb_url_search_entry_t *e = s->sp->first; e && n < count; e = e->next) {
+        const char *name = (e->name.data && e->name.length > 0)
+                               ? (const char *)e->name.data : "";
+        const char *value = (e->value.data && e->value.length > 0)
+                                ? (const char *)e->value.data : "";
+        names[n] = strdup(name);
+        values[n] = strdup(value);
+        if (!names[n] || !values[n]) {
+            for (size_t i = 0; i <= n; ++i) {
+                free(names[i]);
+                free(values[i]);
+            }
+            free(names);
+            free(values);
+            JS_ThrowOutOfMemory(ctx);
+            return -1;
+        }
+        n++;
+    }
+    *out_names = names;
+    *out_values = values;
+    *out_count = n;
+    return 0;
+}
+
+static void qjs_urlsp_snapshot_free(char **names, char **values, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        free(names[i]);
+        free(values[i]);
+    }
+    free(names);
+    free(values);
+}
 
 
 static void qjs_urlsp_iter_finalizer(JSRuntime *rt, JSValue val) {
     qjs_urlsp_iter_state_t *state = (qjs_urlsp_iter_state_t *)JS_GetOpaque(val, QJS_CORE_CLASS_ID_URL_SP_ITER);
     if (state) {
+        qjs_urlsp_snapshot_free(state->names, state->values, state->count);
         js_free_rt(rt, state);
     }
 }
@@ -1182,31 +1239,28 @@ static JSValue qjs_urlsp_iter_next(JSContext *ctx, JSValueConst this_val, int ar
     if (JS_IsException(obj)) {
         return obj;
     }
-    
-    if (!state || !state->current) {
+
+    if (!state || state->idx >= state->count) {
         JS_SetPropertyStr(ctx, obj, "done", JS_TRUE);
         JS_SetPropertyStr(ctx, obj, "value", JS_UNDEFINED);
     } else {
         JSValue value;
-        const char *name_str = (state->current->name.data && state->current->name.length > 0) ? (const char *)state->current->name.data : "";
-        size_t name_len = state->current->name.length;
-        
-        const char *val_str = (state->current->value.data && state->current->value.length > 0) ? (const char *)state->current->value.data : "";
-        size_t val_len = state->current->value.length;
+        const char *name_str = state->names[state->idx];
+        const char *val_str = state->values[state->idx];
 
         if (state->mode == 1) { /* keys */
-            value = JS_NewStringLen(ctx, name_str, name_len);
+            value = JS_NewString(ctx, name_str);
         } else if (state->mode == 2) { /* values */
-            value = JS_NewStringLen(ctx, val_str, val_len);
+            value = JS_NewString(ctx, val_str);
         } else { /* entries */
             JSValue pair = JS_NewArray(ctx);
-            JS_SetPropertyUint32(ctx, pair, 0, JS_NewStringLen(ctx, name_str, name_len));
-            JS_SetPropertyUint32(ctx, pair, 1, JS_NewStringLen(ctx, val_str, val_len));
+            JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, name_str));
+            JS_SetPropertyUint32(ctx, pair, 1, JS_NewString(ctx, val_str));
             value = pair;
         }
         JS_SetPropertyStr(ctx, obj, "done", JS_FALSE);
         JS_SetPropertyStr(ctx, obj, "value", value);
-        state->current = state->current->next;
+        state->idx++;
     }
     return obj;
 }
@@ -1229,8 +1283,13 @@ static JSValue qjs_create_iterator(JSContext *ctx, JSValueConst this_val, bool i
         JS_FreeValue(ctx, iterator);
         return JS_EXCEPTION;
     }
-    
-    state->current = s->sp->first;
+
+    if (qjs_urlsp_snapshot(ctx, s, &state->names, &state->values, &state->count) != 0) {
+        js_free(ctx, state);
+        JS_FreeValue(ctx, iterator);
+        return JS_EXCEPTION;
+    }
+    state->idx = 0;
     state->mode = is_keys ? 1 : (is_values ? 2 : 0);
 
     JS_SetOpaque(iterator, state);
@@ -1277,32 +1336,33 @@ static JSValue qjs_urlsp_for_each(JSContext *ctx, JSValueConst this_val, int arg
     qjs_urlsp_obj_t *s = qjs_urlsp_get_obj(this_val);
     if (!s) return JS_ThrowTypeError(ctx, "not a URLSearchParams object");
     if (argc < 1 || !JS_IsFunction(ctx, argv[0])) return JS_ThrowTypeError(ctx, "URLSearchParams.forEach requires a callback");
-    
+
     JSValue callback = argv[0];
     JSValue this_arg = (argc >= 2) ? argv[1] : JS_UNDEFINED;
-    lxb_url_search_entry_t *entry = s->sp->first;
-    
-    while (entry) {
-        const char *name_str = (entry->name.data && entry->name.length > 0) ? (const char *)entry->name.data : "";
-        size_t name_len = entry->name.length;
-        
-        const char *val_str = (entry->value.data && entry->value.length > 0) ? (const char *)entry->value.data : "";
-        size_t val_len = entry->value.length;
 
-        JSValue val = JS_NewStringLen(ctx, val_str, val_len);
-        JSValue key = JS_NewStringLen(ctx, name_str, name_len);
+    /* 快照遍历：回调内 append/delete 会销毁/重建 mraw 条目，
+     * 裸指针遍历是 UAF（与迭代器同一根因）。 */
+    char **names = NULL;
+    char **values = NULL;
+    size_t count = 0;
+    if (qjs_urlsp_snapshot(ctx, s, &names, &values, &count) != 0) {
+        return JS_EXCEPTION;
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        JSValue val = JS_NewString(ctx, values[i]);
+        JSValue key = JS_NewString(ctx, names[i]);
         JSValueConst args[3] = { val, key, this_val };
         JSValue ret = JS_Call(ctx, callback, this_arg, 3, args);
+        JS_FreeValue(ctx, val);
+        JS_FreeValue(ctx, key);
         if (JS_IsException(ret)) {
-            JS_FreeValue(ctx, val);
-            JS_FreeValue(ctx, key);
+            qjs_urlsp_snapshot_free(names, values, count);
             return ret;
         }
         JS_FreeValue(ctx, ret);
-        JS_FreeValue(ctx, val);
-        JS_FreeValue(ctx, key);
-        entry = entry->next;
     }
+    qjs_urlsp_snapshot_free(names, values, count);
     return JS_UNDEFINED;
 }
 

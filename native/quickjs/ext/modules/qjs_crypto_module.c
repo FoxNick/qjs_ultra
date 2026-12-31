@@ -41,8 +41,8 @@ qjs_hash_lookup(const char *name, size_t len)
     int i;
     for (i = 0; qjs_hash_algorithms[i].name != NULL; i++) {
         if (strlen(qjs_hash_algorithms[i].name) == len
-            && qjs_strncasecmp((const u_char *)qjs_hash_algorithms[i].name,
-                               (const u_char *)name, len) == 0)
+            && qjs_strncasecmp((u_char *)qjs_hash_algorithms[i].name,
+                               (u_char *)name, len) == 0)
         {
             return qjs_hash_algorithms[i].fn();
         }

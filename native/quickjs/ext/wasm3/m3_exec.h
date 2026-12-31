@@ -629,6 +629,7 @@ d_m3Op(Call) {
 d_m3Op(CallIndirect) {
   u32 tableIndex = slot(u32);
   IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
   IM3FuncType type = immediate(IM3FuncType);
   i32 stackOffset = immediate(i32);
   IM3Memory memory = m3MemInfo(_mem);
@@ -637,11 +638,21 @@ d_m3Op(CallIndirect) {
 
   m3ret_t r = m3Err_none;
 
+  M3TableInfo *ti = tableIdx == 0
+                        ? &module->tableInfo
+                        : (tableIdx < module->numTables
+                               ? &module->extraTableInfo[tableIdx - 1]
+                               : NULL);
+  IM3Function *elems = tableIdx == 0
+                           ? module->tableElems
+                           : (tableIdx < module->numTables
+                                  ? module->extraTableElems[tableIdx - 1]
+                                  : NULL);
 
-  IM3Function *elems = module->tableElems;
-
-  if (M3_LIKELY(elems && tableIndex < module->tableInfo.curSize)) {
-    IM3Function function = module->tableElems[tableIndex];
+  if (M3_UNLIKELY(!ti || ti->elemTy != kFuncRef))
+    r = m3Err_trapIndirectCallTypeMismatch;
+  else if (M3_LIKELY(elems && tableIndex < ti->curSize)) {
+    IM3Function function = elems[tableIndex];
 
     if (M3_LIKELY(function)) {
       if (M3_LIKELY(type == function->funcType)) {
@@ -664,6 +675,41 @@ d_m3Op(CallIndirect) {
       r = m3Err_trapTableElementIsNull;
   } else
     r = m3Err_trapTableIndexOutOfRange;
+
+  if (M3_UNLIKELY(r))
+    newTrap(r);
+  else
+    forwardTrap(r);
+}
+
+d_m3Op(CallRef) {
+  u64 ref = slot(u64);
+  IM3FuncType type = immediate(IM3FuncType);
+  i32 stackOffset = immediate(i32);
+  IM3Memory memory = m3MemInfo(_mem);
+  IM3Function function = (IM3Function)(uintptr_t)ref;
+  m3ret_t r = m3Err_none;
+
+  if (M3_LIKELY(function)) {
+    if (M3_LIKELY(type == function->funcType)) {
+      m3stack_t sp = _sp + stackOffset;
+      if (M3_UNLIKELY(not function->compiled)) r = CompileFunction(function);
+
+      if (M3_LIKELY(not r)) {
+        r = Call(function->compiled, sp, _mem, d_m3OpDefaultArgs);
+        _mem = memory->mallocated;
+
+        if (M3_LIKELY(not r))
+          nextOpDirect();
+        else {
+          pushBacktraceFrame();
+          forwardTrap(r);
+        }
+      }
+    } else
+      r = m3Err_trapIndirectCallTypeMismatch;
+  } else
+    r = m3Err_trapTableElementIsNull;
 
   if (M3_UNLIKELY(r))
     newTrap(r);
@@ -1759,13 +1805,24 @@ d_m3Op(TblInit) {
   u32 n = slot(u32);
   u32 s = slot(u32);
   u32 d = slot(u32);
-  if (M3_UNLIKELY(tableIdx != 0 || elemIdx >= module->numPassiveElems ||
+  M3TableInfo *ti = tableIdx == 0
+                        ? &module->tableInfo
+                        : (tableIdx < module->numTables
+                               ? &module->extraTableInfo[tableIdx - 1]
+                               : NULL);
+  IM3Function *elems = tableIdx == 0
+                           ? module->tableElems
+                           : (tableIdx < module->numTables
+                                  ? module->extraTableElems[tableIdx - 1]
+                                  : NULL);
+  if (M3_UNLIKELY(!ti || !elems || elemIdx >= module->numPassiveElems ||
+                  !module->passiveElems[elemIdx] ||
                   (u64)s + n > module->passiveElemCounts[elemIdx] ||
-                  (u64)d + n > module->tableInfo.curSize)) {
+                  (u64)d + n > ti->curSize)) {
     newTrap(m3Err_trapTableIndexOutOfRange);
   }
   for (u32 k = 0; k < n; ++k)
-    module->tableElems[d + k] = module->passiveElems[elemIdx][s + k];
+    elems[d + k] = module->passiveElems[elemIdx][s + k];
   nextOp();
 }
 
@@ -1799,27 +1856,38 @@ d_m3Op(SelectSlot_128) {
 
 d_m3Op(TblGrow) {
   IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
   u32 delta = slot(u32);
   u64 initRef = slot(u64);
-  IM3Table table = module->table;
-  u32 oldSize = module->tableInfo.curSize;
+  if (M3_UNLIKELY(tableIdx >= module->numTables)) {
+    _r0 = (m3reg_t)-1;
+    nextOp();
+  }
+  M3TableInfo *ti = tableIdx == 0
+                        ? &module->tableInfo
+                        : &module->extraTableInfo[tableIdx - 1];
+  IM3Function **elemsSlot = tableIdx == 0
+                                ? &module->tableElems
+                                : &module->extraTableElems[tableIdx - 1];
+  IM3Table table = tableIdx == 0 ? module->table : NULL;
+  u32 oldSize = ti->curSize;
   u32 newSize = oldSize + delta;
-  if (M3_UNLIKELY(newSize > module->tableInfo.maxSize || newSize < oldSize)) {
+  if (M3_UNLIKELY(newSize > ti->maxSize || newSize < oldSize)) {
     _r0 = (m3reg_t)-1;
     nextOp();
   }
   IM3Function *newElems = (IM3Function *)m3_ReallocArray(
-      IM3Function, module->tableElems, newSize, oldSize);
+      IM3Function, *elemsSlot, newSize, oldSize);
   if (M3_UNLIKELY(not newElems)) {
     _r0 = (m3reg_t)-1;
     nextOp();
   }
-  module->tableElems = newElems;
+  *elemsSlot = newElems;
   if (table) {
     table->funcs = newElems;
     table->info.curSize = newSize;
   }
-  module->tableInfo.curSize = newSize;
+  ti->curSize = newSize;
   IM3Function fillFunc = (IM3Function)(uintptr_t)initRef;
   for (u32 i = oldSize; i < newSize; ++i) newElems[i] = fillFunc;
   _r0 = oldSize;
@@ -1828,14 +1896,25 @@ d_m3Op(TblGrow) {
 
 d_m3Op(TblFill) {
   IM3Module module = immediate(IM3Module);
+  u32 tableIdx = immediate(u32);
   u32 n = slot(u32);
   u64 ref = slot(u64);
   u32 i = slot(u32);
-  if (M3_UNLIKELY((u64)i + n > module->tableInfo.curSize)) {
+  M3TableInfo *ti = tableIdx == 0
+                        ? &module->tableInfo
+                        : (tableIdx < module->numTables
+                               ? &module->extraTableInfo[tableIdx - 1]
+                               : NULL);
+  IM3Function *elems = tableIdx == 0
+                           ? module->tableElems
+                           : (tableIdx < module->numTables
+                                  ? module->extraTableElems[tableIdx - 1]
+                                  : NULL);
+  if (M3_UNLIKELY(!ti || !elems || (u64)i + n > ti->curSize)) {
     newTrap(m3Err_trapTableIndexOutOfRange);
   }
   IM3Function fn = (IM3Function)(uintptr_t)ref;
-  for (u32 k = 0; k < n; ++k) module->tableElems[i + k] = fn;
+  for (u32 k = 0; k < n; ++k) elems[i + k] = fn;
   nextOp();
 }
 

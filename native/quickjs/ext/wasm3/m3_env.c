@@ -491,21 +491,33 @@ M3Result InitElements(IM3Module io_module) {
   for (u32 i = 0; i < io_module->numElementSegments; ++i) {
     u32 flags;
     _(ReadLEB_u32(&flags, &bytes, end));
+    _throwif(m3Err_wasmMalformed, flags > 7);
 
     i32 offset = 0;
     u32 tableIndex = 0;
     bool isPassive = (flags & 1) != 0;
     bool hasTableIdx = (flags == 2 || flags == 6);
-    bool isDeclarative = (flags & 3) == 3;
-    bool hasElemKind = (flags & 1) != 0 || flags == 2 || flags == 6;
+    bool isDeclarative = (flags == 3 || flags == 7);
+    // Reference-types adds expression-based element segments (flags 4..7),
+    // which allow ref.null and ref.func expressions instead of bare funcidx.
+    bool isExprSeg = (flags & 4) != 0;
+    bool hasElemKind = (flags == 1 || flags == 2 || flags == 3);
 
+    M3TableInfo *ti = NULL;
+    IM3Function **elemsSlot = NULL;
     if (hasTableIdx) {
       _(ReadLEB_u32(&tableIndex, &bytes, end));
-      _throwif("only one table is supported yet", tableIndex != 0);
+      _throwif("table index out of range", tableIndex >= io_module->numTables);
     }
-    if (flags == 0 || flags == 2 || flags == 4 || flags == 6) {
+    if (!isPassive) {
       _(EvaluateExpression(io_module, &offset, c_m3Type_i32, &bytes, end));
       _throwif("table underflow", offset < 0);
+      ti = tableIndex == 0
+               ? &io_module->tableInfo
+               : &io_module->extraTableInfo[tableIndex - 1];
+      elemsSlot = tableIndex == 0
+                      ? &io_module->tableElems
+                      : &io_module->extraTableElems[tableIndex - 1];
     }
     if (hasElemKind) {
       u8 elemKind;
@@ -516,42 +528,58 @@ M3Result InitElements(IM3Module io_module) {
     u32 numElements;
     _(ReadLEB_u32(&numElements, &bytes, end));
 
-    u32 segIdx = io_module->numPassiveElems;
-    if (isPassive && segIdx >= 64) {
-      /* Passive segments beyond the fixed inline table are ignored. */
-      continue;
-    }
-    if (isPassive && !isDeclarative) {
-      io_module->passiveElems[segIdx] = (IM3Function *)m3_AllocArray(IM3Function, numElements ? numElements : 1);
+    /* table.init's elemIdx is the segment's ordinal in the element section,
+     * so passive segments must be stored at that ordinal, not at a compacted
+     * counter index. Declarative or overflowed segments leave a NULL hole
+     * that op_TblInit traps on. */
+    u32 segIdx = i;
+    bool storePassive = isPassive && !isDeclarative && segIdx < 64;
+    if (storePassive) {
+      io_module->passiveElems[segIdx] = (IM3Function *)m3_AllocArray(
+          IM3Function, numElements ? numElements : 1);
       _throwifnull(io_module->passiveElems[segIdx]);
       io_module->passiveElemCounts[segIdx] = numElements;
-      io_module->numPassiveElems++;
+      if (segIdx + 1 > io_module->numPassiveElems)
+        io_module->numPassiveElems = segIdx + 1;
     }
 
     size_t endElement = (size_t)numElements + (size_t)offset;
-    if ((flags & 1) == 0) {
-      _throwif("table overflow", endElement > io_module->tableInfo.maxSize);
-      if (endElement > io_module->tableInfo.curSize) {
-        io_module->tableElems =
-            m3_ReallocArray(IM3Function, io_module->tableElems, endElement,
-                            io_module->tableInfo.curSize);
-        io_module->tableInfo.curSize = (u32)endElement;
+    if (!isPassive) {
+      _throwif("table overflow", endElement > ti->maxSize);
+      if (endElement > ti->curSize) {
+        IM3Function *newElems = m3_ReallocArray(
+            IM3Function, *elemsSlot, endElement, ti->curSize);
+        _throwifnull(newElems);
+        *elemsSlot = newElems;
+        if (tableIndex == 0 && io_module->table) {
+          io_module->table->funcs = newElems;
+          io_module->table->info.curSize = (u32)endElement;
+        }
+        ti->curSize = (u32)endElement;
       }
-      _throwifnull(io_module->tableElems);
     }
 
     for (u32 e = 0; e < numElements; ++e) {
-      u32 funcIndex;
-      _(ReadLEB_u32(&funcIndex, &bytes, end));
       IM3Function function = NULL;
-      if ((flags & 1) == 0 || (isPassive && !isDeclarative)) {
+      if (isExprSeg) {
+        // Both funcref and externref evaluate to an 8-byte m3ref_t.
+        // M3TableElemType uses raw wasm type bytes (0x70/0x6f), whereas
+        // EvaluateExpression expects the compact M3ValueType enum.
+        m3ref_t ref = 0;
+        u8 exprType = (!isPassive && ti->elemTy == kExternRef)
+                          ? c_m3Type_externref : c_m3Type_funcref;
+        _(EvaluateExpression(io_module, &ref, exprType, &bytes, end));
+        function = (IM3Function)(uintptr_t)ref;
+      } else {
+        u32 funcIndex;
+        _(ReadLEB_u32(&funcIndex, &bytes, end));
         _throwif("function index out of range",
                  funcIndex >= io_module->numFunctions);
-        function = &io_module->functions[funcIndex];
+        if (!isDeclarative) function = &io_module->functions[funcIndex];
       }
-      if ((flags & 1) == 0)
-        io_module->tableElems[e + offset] = function;
-      else if (isPassive && !isDeclarative)
+      if (!isPassive)
+        (*elemsSlot)[e + offset] = function;
+      else if (storePassive)
         io_module->passiveElems[segIdx][e] = function;
     }
   }
@@ -861,13 +889,30 @@ M3ValueType m3_GetRetType(IM3Function i_function, uint32_t index) {
   return c_m3Type_none;
 }
 
-u8 *GetStackPointerForArgs(IM3Function i_function) {
-  u64 *stack = (u64 *)i_function->module->runtime->stack;
+static inline u32 TypeIOWidth(u8 i_type) {
+  return IsV128Type(i_type) ? 16 : 8;
+}
+
+/* CompileFunction lays out return slots linearly and then aligns each
+ * argument slot to 8 bytes (16 for v128). Mirror that exact layout here so
+ * mixed v128/scalar signatures (e.g. (v128)->i32) do not shift arguments. */
+static u32 GetStackOffsetForArg(IM3Function i_function, u32 i_arg) {
+  u32 offset = 0;
   IM3FuncType ftype = i_function->funcType;
 
-  stack += ftype->numRets;
+  for (u32 i = 0; i < ftype->numRets; ++i) {
+    offset += TypeIOWidth(d_FuncRetType(ftype, i));
+  }
+  for (u32 i = 0; i <= i_arg; ++i) {
+    u8 type = d_FuncArgType(ftype, i);
+    u32 width = TypeIOWidth(type);
+    u32 align = IsV128Type(type) ? 16 : 8;
+    offset = (offset + align - 1) & ~(align - 1);
+    if (i == i_arg) break;
+    offset += width;
+  }
 
-  return (u8 *)stack;
+  return offset;
 }
 
 M3Result m3_CallV(IM3Function i_function, ...) {
@@ -898,28 +943,37 @@ M3Result m3_CallVL(IM3Function i_function, va_list i_args) {
   ClearBacktrace(runtime);
 #endif
 
-  u8 *s = GetStackPointerForArgs(i_function);
+  u8 *argsBase = (u8 *)runtime->stack;
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
+    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = va_arg(i_args, i32);
-        s += 8;
         break;
       case c_m3Type_i64:
         *(i64 *)(s) = va_arg(i_args, i64);
-        s += 8;
         break;
 #if d_m3HasFloat
       case c_m3Type_f32:
         *(f32 *)(s) = va_arg(i_args, f64);
-        s += 8;
         break;  // f32 is passed as f64
       case c_m3Type_f64:
         *(f64 *)(s) = va_arg(i_args, f64);
-        s += 8;
         break;
 #endif
+      case c_m3Type_funcref:
+      case c_m3Type_externref:
+        *(m3ref_t *)(s) = va_arg(i_args, m3ref_t);
+        break;
+      case c_m3Type_v128: {
+        /* v128 does not fit a portable va_arg scalar; m3_CallV passes a
+         * const m3v128_t* pointer (16 bytes). */
+        const u8 *v = va_arg(i_args, const u8 *);
+        if (!v) return "null v128 argument";
+        memcpy(s, v, 16);
+        break;
+      }
       default:
         return "unknown argument type";
     }
@@ -956,28 +1010,32 @@ M3Result m3_Call(IM3Function i_function, uint32_t i_argc,
   ClearBacktrace(runtime);
 #endif
 
-  u8 *s = GetStackPointerForArgs(i_function);
+  u8 *argsBase = (u8 *)runtime->stack;
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
+    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = *(i32 *)i_argptrs[i];
-        s += 8;
         break;
       case c_m3Type_i64:
         *(i64 *)(s) = *(i64 *)i_argptrs[i];
-        s += 8;
         break;
 #if d_m3HasFloat
       case c_m3Type_f32:
         *(f32 *)(s) = *(f32 *)i_argptrs[i];
-        s += 8;
         break;
       case c_m3Type_f64:
         *(f64 *)(s) = *(f64 *)i_argptrs[i];
-        s += 8;
         break;
 #endif
+      case c_m3Type_funcref:
+      case c_m3Type_externref:
+        *(m3ref_t *)(s) = *(const m3ref_t *)i_argptrs[i];
+        break;
+      case c_m3Type_v128:
+        memcpy(s, i_argptrs[i], 16);
+        break;
       default:
         return "unknown argument type";
     }
@@ -1015,28 +1073,49 @@ M3Result m3_CallArgv(IM3Function i_function, uint32_t i_argc,
   ClearBacktrace(runtime);
 #endif
 
-  u8 *s = GetStackPointerForArgs(i_function);
+  u8 *argsBase = (u8 *)runtime->stack;
 
   for (u32 i = 0; i < ftype->numArgs; ++i) {
+    u8 *s = argsBase + GetStackOffsetForArg(i_function, i);
     switch (d_FuncArgType(ftype, i)) {
       case c_m3Type_i32:
         *(i32 *)(s) = strtoul(i_argv[i], NULL, 10);
-        s += 8;
         break;
       case c_m3Type_i64:
         *(i64 *)(s) = strtoull(i_argv[i], NULL, 10);
-        s += 8;
         break;
 #if d_m3HasFloat
       case c_m3Type_f32:
         *(f32 *)(s) = strtod(i_argv[i], NULL);
-        s += 8;
         break;  // strtof would be less portable
       case c_m3Type_f64:
         *(f64 *)(s) = strtod(i_argv[i], NULL);
-        s += 8;
         break;
 #endif
+      case c_m3Type_funcref:
+      case c_m3Type_externref: {
+        const char *arg = i_argv[i];
+        if (strcmp(arg, "null") == 0 || strcmp(arg, "0") == 0) {
+          *(m3ref_t *)(s) = 0;
+        } else {
+          *(m3ref_t *)(s) = (m3ref_t)strtoull(arg, NULL, 0);
+        }
+        break;
+      }
+      case c_m3Type_v128: {
+        const char *arg = i_argv[i];
+        u8 bytes[16];
+        if (strlen(arg) != 32) return "invalid v128 literal";
+        for (u32 k = 0; k < 16; ++k) {
+          char hex[3] = { arg[k * 2], arg[k * 2 + 1], '\0' };
+          char *end = NULL;
+          unsigned long v = strtoul(hex, &end, 16);
+          if (end != hex + 2) return "invalid v128 literal";
+          bytes[k] = (u8)v;
+        }
+        memcpy(s, bytes, 16);
+        break;
+      }
       default:
         return "unknown argument type";
     }
@@ -1097,6 +1176,15 @@ M3Result m3_GetResults(IM3Function i_function, uint32_t i_retc,
         s += 8;
         break;
 #endif
+      case c_m3Type_funcref:
+      case c_m3Type_externref:
+        *(m3ref_t *)o_retptrs[i] = *(const m3ref_t *)(s);
+        s += 8;
+        break;
+      case c_m3Type_v128:
+        memcpy((void *)o_retptrs[i], s, 16);
+        s += 16;
+        break;
       default:
         return "unknown return type";
     }
@@ -1141,6 +1229,15 @@ M3Result m3_GetResultsVL(IM3Function i_function, va_list o_rets) {
         s += 8;
         break;
 #endif
+      case c_m3Type_funcref:
+      case c_m3Type_externref:
+        *va_arg(o_rets, m3ref_t *) = *(const m3ref_t *)(s);
+        s += 8;
+        break;
+      case c_m3Type_v128:
+        memcpy(va_arg(o_rets, u8 *), s, 16);
+        s += 16;
+        break;
       default:
         return "unknown argument type";
     }
