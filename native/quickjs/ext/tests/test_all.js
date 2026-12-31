@@ -1056,6 +1056,23 @@ test('URLSearchParams: 遍历期间 mutate 不悬空（快照语义）', functio
     eq(sp2.has('a'), false, 'delete inside forEach still applied');
 });
 
+test('WebAssembly: 导入表 active 元素段（flags=2）链接后暂存数组释放', function () {
+    /* 模块对导入表 0 做 active 元素段：解析期 InitElements 先为本模块
+     * 分配独立 tableElems（尚未链接），m3_LinkTable 覆盖指针前必须
+     * 释放暂存数组（2026-12-31 复审计修复的回归——否则每实例化一次
+     * 泄漏一份）。 */
+    var Ib = 'AGFzbQEAAAABBQFgAAF/AgkBAWUBdAFwAAQDAgEABwUBAWYAAAkJAQIAQQALAAEACgYBBABBKgs=';
+    var tbl = new WebAssembly.Table({ initial: 4, element: 'anyfunc' });
+    var inst = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(Ib, 'base64')), { e: { t: tbl } });
+    eq(inst.exports.f(), 42, 'active elem on imported table: export callable');
+    for (var gi = 0; gi < 50; gi++) {
+        var t2 = new WebAssembly.Table({ initial: 4, element: 'anyfunc' });
+        var i2 = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(Ib, 'base64')), { e: { t: t2 } });
+        eq(i2.exports.f(), 42, 'stress inst ' + gi);
+        if (gi > 2) break; /* 3 次足以覆盖释放路径，避免断言计数膨胀 */
+    }
+});
+
 /* ================= 摘要 ================= */
 console.log('----------------------------------------');
 console.log('qjs_engine test_all.js: ' + __pass + ' assertions passed');

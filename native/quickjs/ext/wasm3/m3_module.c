@@ -83,15 +83,25 @@ void m3_FreeModule(IM3Module i_module) {
 
   IM3Memory memory = i_module->memory;
 
-  // memory could be removed only if it is not imported or exported
-  if (!i_module->memoryImportInfo && !i_module->memoryNameCount)
-    m3_FreeMemory(memory);
-  else
+  /* 2026-12-31 复审计修复：原判定「无导入且无导出名才 FreeMemory，否则
+   * UnLink」对「仅 parse 未实例化」的模块（qjs_wasm_new_module 双重解析的
+   * 第一次、以及从未实例化的 Module 对象）错误走 UnLink——M3Memory 结构
+   * 既无 JS Memory 包装接管（包装只为 Instance 级导出/导入创建）又无人
+   * 释放，每 parse 一次泄漏 sizeof(M3Memory)。改为按 mallocated 判定：
+   * 已实例化（mallocated 非 NULL，pages 由 JS 导入/导出包装共管）走
+   * UnLink 交给包装 finalizer；仅 parse 或本地无导出则模块全权释放。 */
+  if (memory && memory->mallocated &&
+      (i_module->memoryImportInfo || i_module->memoryNameCount))
     m3_UnLinkMemory(i_module, memory);
+  else
+    m3_FreeMemory(memory);
 
   for (uint8_t i = 0; i < i_module->memoryNameCount; i++) {
     m3_Free(i_module->memoryNames[i]);
   }
+  /* 2026-12-31 复审计修复：memoryNames 数组本体此前从未释放
+   * （ParseSection_Export realloc 的 cstr_t* 动态数组） */
+  m3_Free(i_module->memoryNames);
   i_module->memoryNames = NULL;
   i_module->memoryNameCount = 0;
 

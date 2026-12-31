@@ -286,3 +286,30 @@
   - 8 参导出调用 ×100 万：1264–1316 ms（约 0.78M calls/s）；ASan 下 30.1 s
   - sql.js：compile 2ms + instantiate 9ms；首调含惰性编译摊销 2+2ms
 - **教训**：共享资源（表/内存）跨模块引用的释放责任必须单向明确——本轮之前 m3_FreeTable（"数组归模块"）与 m3_FreeModule（"数组归表"）互相踢皮球，只有配合 JS 引用图的具体死亡顺序才暴露为泄漏；所有权设计应以"最后一个持有者释放"为准绳显式建模。
+
+## 十六、第七轮复审计（2026-12-31 深夜：生产放行前全量复验）
+
+第六轮修复提交后、推送前，对全部改动 diff 逐文件通读 + 双构建 + 强化警告 + 全量回归 + 真实样本 ASan/UBSan/LSan 三重验证。新增修复 5 项：
+
+### A. 复审计发现与修复
+
+1. **解析期暂存表数组泄漏（m3_bind.c m3_LinkTable）**：模块对导入表 0 有 active 元素段时，InitElements 在链接前为本模块分配独立 tableElems；链接时指针被直接覆盖成孤儿。修复：覆盖前释放（语义上 active 段真实落表以 owner 为准，与原行为一致，仅补释放）。已固化专项回归测试（`test_all.js` 432/432，+5 断言）。
+2. **常量表对齐 UB（m3_compile.c，UBSan 实证）**：`constants` 是 `m3slot_t`（u32）数组，裸 `u64*` 强转读写在 slot 奇偶不齐时为 UB（sql.js/brotli 大模块触发 `store to misaligned address`，ARMv7 严格对齐平台可 SIGBUS）。三处读写改 memcpy（编译为寄存器操作，基准复核无性能回归）。**此修复让 sqlcall2/batch 首次完整跑通**——此前 UBSan `-fno-sanitize-recover` 使进程提前终止。
+3. **code page u64 写对齐（m3_code.c EmitWord64）**：32 位平台（armeabi-v7a 等）`code[]` 为指针宽度数组，lineIndex 奇数时仅 4 字节对齐。改 memcpy 对齐无关写入。运行期 `immediate(u64)` 读侧受 `M3_NO_UBSAN` 豁免且 64 位平台恒 8 对齐，维持上游惯例。
+4. **memoryNames 数组本体泄漏（m3_module.c，原生遗留）**：`ParseSection_Export` realloc 的 `cstr_t*` 数组只释放了字符串条目，数组本体从未释放（每个含 memory 导出的模块泄漏一组）。
+5. **M3Memory 结构所有权判定（m3_module.c，原生遗留）**：原「无导入且无导出名才 FreeMemory，否则 UnLink」对**仅 parse 未实例化**的模块（`qjs_wasm_new_module` 双重解析的第一遍、从未实例化的 Module 对象）错误走 UnLink——M3Memory 无 JS 包装接管（包装只为 Instance 级创建）且无人释放，每 parse 一次泄漏 sizeof(M3Memory)。改为按 `mallocated` 判定：已实例化（与 JS 导入/导出包装共管 pages）走 UnLink 交给包装 finalizer；仅 parse 或本地无导出则模块全权释放。
+
+### B. 复审计方法教训
+
+- 第六轮真实样本 ASan 验证因管道 grep 截断 + UBSan abort 提前终止而**给出假阴性**（"干净"实为进程未跑完整）。本轮改用完整日志 + rc + 全量 grep 三重确认后，暴露出上述 4/5 两个一直存在的原生遗留泄漏。**验证结论必须建立在进程完整执行之上**。
+- stash 二分定位"泄漏是否本轮引入"时同样被 UBSan abort 干扰——修复 UBSan 后泄漏"出现"实为脚本首次完整执行。
+
+### C. 验证矩阵（第七轮）
+
+| 项目 | 结果 |
+|------|------|
+| `test_all.js`（Release） | **432/432**（+5 断言） |
+| `test_all.js`（ASan+UBSan+LSan） | **432/432，0 泄漏 0 UB** |
+| sql.js / brotli / 央视频 / 专项导入表元素段 / memory 持有实验 | 全部 rc=0，0 泄漏 0 UB |
+| 强化警告（-Wall -Wextra -Wshadow 等） | 本轮改动文件 0 新告警（wasm.c 既有风格类告警为第六轮已核查基线） |
+| 基准复核（三轮） | 双参 1457–1470ms（基线 1477–1531），8 参 1244ms（基线 1264–1316），实例化 <1ms——无回归 |

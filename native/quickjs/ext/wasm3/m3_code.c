@@ -7,6 +7,8 @@
 
 #include "m3_code.h"
 
+#include <string.h> /* memcpy（EmitWord64 对齐无关写入） */
+
 #include "m3_env.h"
 
 //---------------------------------------------------------------------------------------------------------------------------------
@@ -83,13 +85,15 @@ void EmitWord32(IM3CodePage i_page, const u32 i_word) {
 }
 
 void EmitWord64(IM3CodePage i_page, const u64 i_word) {
+  /* 2026-12-31 复审计修复：code[] 是指针宽度数组，32 位平台（M3_SIZEOF_PTR
+   * == 4）lineIndex 为奇数时地址仅 4 字节对齐，裸 u64* 写为 UB（ARMv7 上
+   * LDRD 要求 8 字节对齐可 SIGBUS）。memcpy 与对齐无关且编译为寄存器操作。 */
+  memcpy(&i_page->code[i_page->info.lineIndex], &i_word, sizeof(i_word));
 #if M3_SIZEOF_PTR == 4
   d_m3Assert(i_page->info.lineIndex + 2 <= i_page->info.numLines);
-  *((u64 *)&i_page->code[i_page->info.lineIndex]) = i_word;
   i_page->info.lineIndex += 2;
 #else
   d_m3Assert(i_page->info.lineIndex + 1 <= i_page->info.numLines);
-  *((u64 *)&i_page->code[i_page->info.lineIndex]) = i_word;
   i_page->info.lineIndex += 1;
 #endif
 }

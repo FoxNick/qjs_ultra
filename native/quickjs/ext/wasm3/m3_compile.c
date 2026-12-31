@@ -635,7 +635,13 @@ static M3Result PushConst(IM3Compilation o, u64 i_word, u8 i_type) {
     for (u16 slot = firstConstSlot; slot < o->slotMaxConstIndex - 1;
          slot += 2) {
       if (IsSlotAllocated(o, slot) and IsSlotAllocated(o, slot + 1)) {
-        u64 constant = *(u64 *)&o->constants[slot - o->slotFirstConstIndex];
+        /* 2026-12-31 复审计修复：constants 是 u32(m3slot_t) 数组，slot 相对
+         * 偏移不保证 8 字节对齐，裸 u64* 强转在严格对齐平台为 UB/SIGBUS
+         * （UBSan 已在 sql.js 大模块上报 store/load misaligned）。memcpy
+         * 编译为寄存器操作，零开销。 */
+        u64 constant;
+        memcpy(&constant, &o->constants[slot - o->slotFirstConstIndex],
+               sizeof(constant));
 
         if (constant == i_word) {
           matchFound = true;
@@ -653,9 +659,11 @@ static M3Result PushConst(IM3Compilation o, u64 i_word, u8 i_type) {
       if (IsSlotAllocated(o, slot)) {
         u64 constant;
         if (is64BitType) {
-          constant = *(u64 *)&o->constants[i];
+          memcpy(&constant, &o->constants[i], sizeof(constant));
         } else {
-          constant = *(u32 *)&o->constants[i];
+          u32 c32;
+          memcpy(&c32, &o->constants[i], sizeof(c32));
+          constant = c32;
         }
         if (constant == i_word) {
           matchFound = true;
@@ -691,11 +699,10 @@ static M3Result PushConst(IM3Compilation o, u64 i_word, u8 i_type) {
       d_m3Assert(constTableIndex < d_m3MaxConstantTableSize);
 
       if (is64BitType) {
-        u64 *constant = (u64 *)&o->constants[constTableIndex];
-        *constant = i_word;
+        /* 对齐无关写入（同上，constants 槽位不保证 8 字节对齐） */
+        memcpy(&o->constants[constTableIndex], &i_word, sizeof(i_word));
       } else {
-        u32 *constant = (u32 *)&o->constants[constTableIndex];
-        *constant = (u32)i_word;
+        memcpy(&o->constants[constTableIndex], &i_word, sizeof(u32));
       }
 
       _(Push(o, i_type, slot));

@@ -343,6 +343,13 @@ M3Result m3_LinkTable(IM3Module io_module, IM3Table i_table) {
     io_module->table_link_next = NULL;
   }
   io_module->table = i_table;
+  /* 2026-12-31 复审计修复：模块解析期若对导入表 0 有 active 元素段，
+   * InitElements 会先为本模块分配一份独立 tableElems（此时尚未链接，
+   * io_module->table == NULL）；链接时旧指针被这里覆盖会成孤儿。
+   * 语义上 active 段的真实落表以 owner（链接后的共享数组/JS Table）
+   * 为准，本模块解析期暂存数组释放即可。 */
+  if (io_module->tableElems && io_module->tableElems != i_table->funcs)
+    m3_Free(io_module->tableElems);
   io_module->tableElems = i_table->funcs;
   /* 模块侧镜像实际表尺寸：JS 侧 Table 包装的尺寸指针指向
    * module->tableInfo.curSize（Table.length/get 边界依据） */
