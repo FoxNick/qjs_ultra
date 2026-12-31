@@ -250,6 +250,16 @@ if(QJS_USE_BORINGSSL_SOURCE AND EXISTS ${EXT_DIR}/boringssl/CMakeLists.txt)
         set(BUILD_TESTING OFF CACHE INTERNAL "" FORCE)
         set(BORINGSSL_BUILD_SOURCE OFF)   # 不做 FIPS 等附加构建
         add_subdirectory(${EXT_DIR}/boringssl ${CMAKE_BINARY_DIR}/boringssl EXCLUDE_FROM_ALL)
+        # BoringSSL 的 crypto/ssl 是独立 target，不继承 qjs_engine 的 IPO 属性。
+        # Release 下与引擎一致启用 IPO/LTO（Clang 为 thin LTO，GCC 为 LTO）：
+        # C/C++ 跨 TU 内联/裁剪；手写与生成的 .S 汇编仍是原生 object，不受影响。
+        if(QJS_ENABLE_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release"
+           AND DEFINED _qjs_ipo_supported AND _qjs_ipo_supported)
+            set_target_properties(crypto ssl PROPERTIES
+                INTERPROCEDURAL_OPTIMIZATION TRUE
+                INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+            message(STATUS "BoringSSL: LTO enabled (Release, IPO)")
+        endif()
         target_link_libraries(qjs_engine INTERFACE ssl crypto)
         target_include_directories(qjs_engine INTERFACE ${EXT_DIR}/boringssl/include)
         message(STATUS "qjs_engine: BoringSSL built from source (ext/boringssl, Go=${GO_EXECUTABLE})")
