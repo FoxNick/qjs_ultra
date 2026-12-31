@@ -930,8 +930,8 @@ test('WebAssembly: 指令层 call_ref / return_call_ref / select_t / ref.is_null
 });
 
 test('WebAssembly: 指令层元素段 expr / table.init / externref / 多表路由', function () {
-    var B = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDwNgAAF/YAF/AXBgAX8BfwMFBAICAQIEBAFwAAIHFwMIY2FsbF9pbmQAAwR0Z2V0AAIBdAEACRECBEEACwLSAAvSAQsHAdIACwoiBAcAIAAaQQcLBwAgABpBDQsGACAAJQALCQAgACAAEQIACw==', 'base64'))).exports;
-    eq(B.call_ind(0), 7, 'active expr element segment (flags 4) + call_indirect');
+    var B = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABDwNgAAF/YAF/AXBgAX8BfwMFBAICAQIEBAFwAAIHFwMIY2FsbF9pbmQAAwR0Z2V0AAIBdAEACRECAkEACwLSAAvSAQsHAdIACwoiBAcAIAAaQQcLBwAgABpBDQsGACAAJQALCQAgACAAEQIACw==', 'base64'))).exports;
+    eq(B.call_ind(0), 7, 'active expr element segment (flags 2) + call_indirect');
     eq(B.call_ind(1), 13, 'active expr element segment second entry');
     eq(B.tget(0)(0), 7, 'table.get returns callable funcref');
     throws(function () { B.call_ind(2); }, 'call_indirect table OOB traps');
@@ -949,7 +949,7 @@ test('WebAssembly: 指令层元素段 expr / table.init / externref / 多表路�
     eq(C.t.length, 5, 'table.grow visible from JS');
     eq(C.is_null(C.tget(4)), 1, 'table.grow fills ref.null extern');
 
-    var D = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCgJgAX8Bf2AAAX8DBQQAAAABBAcCcAABcAABBxwCB2NhbGxfdDEAAg5ncm93X2ZpbGxfY2FsbAADCRICAgBBAAsAAQAGAUEACwHSAAsKOAQIACAAGkHvAAsIACAAGkHeAQsJAEEAIAARAAELGgDQcEEB/A8BGkEA0gFBAfwRAUEAQQARAAEL', 'base64'))).exports;
+    var D = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCgJgAX8Bf2AAAX8DBQQAAAABBAcCcAABcAABBxwCB2NhbGxfdDEAAg5ncm93X2ZpbGxfY2FsbAADCRECBABBAAsBAAYBQQALAdIACwo4BAgAIAAaQe8ACwgAIAAaQd4BCwkAQQAgABEAAQsaANBwQQH8DwEaQQDSAUEB/BEBQQBBABEAAQs=', 'base64'))).exports;
     eq(D.call_t1(0), 111, 'call_indirect on table 1 (flags 6 active expr segment)');
     eq(D.grow_fill_call(), 222, 'table.grow 1 + table.fill 1 + call_indirect on table 1');
     throws(function () { D.call_t1(9); }, 'call_indirect on table 1 OOB traps');

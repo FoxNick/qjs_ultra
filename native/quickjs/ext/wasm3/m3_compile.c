@@ -1667,7 +1667,13 @@ static M3Result Compile_CallIndirect(IM3Compilation o, m3opcode_t i_opcode) {
 
     _throwif("function call type index out of range",
              typeIndex >= o->module->numFuncTypes);
-    _throwif("table index out of range", tableIndex >= o->module->numTables);
+    /* table index 0 恒合法：模块可能只导入表（无本地 table section，
+     * numTables=0），index 0 由 tableInfo 承载（ParseSection_Import
+     * 已 ParseType_Table）。仅非零索引需对照本地表数量。
+     * 2026-12-31 设备回归：旧校验 `tableIndex >= numTables` 把
+     * Emscripten 导入表模块（numTables=0）的所有 call_indirect 拒编。 */
+    _throwif("table index out of range",
+             tableIndex != 0 && tableIndex >= o->module->numTables);
     M3TableInfo *tableInfo = tableIndex == 0
                                  ? &o->module->tableInfo
                                  : &o->module->extraTableInfo[tableIndex - 1];
@@ -2299,7 +2305,9 @@ static M3Result Compile_TableGet(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
-  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  /* table index 0 恒合法（可指向导入表 tableInfo，numTables 只计本地表） */
+  _throwif("table index out of range",
+           tableIndex != 0 && tableIndex >= o->module->numTables);
   _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
 
   _(SpillTopToSlots(o, 1));
@@ -2317,7 +2325,9 @@ static M3Result Compile_TableSet(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
-  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  /* table index 0 恒合法（可指向导入表 tableInfo，numTables 只计本地表） */
+  _throwif("table index out of range",
+           tableIndex != 0 && tableIndex >= o->module->numTables);
   _throwif(m3Err_wasmMalformed, GetStackTypeFromTop(o, 1) != c_m3Type_i32);
   _throwif(m3Err_wasmMalformed,
            GetStackTopType(o) != TableRefTypeFor(o, tableIndex));
@@ -2349,7 +2359,9 @@ static M3Result Compile_TableGrow(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
-  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  /* table index 0 恒合法（可指向导入表 tableInfo，numTables 只计本地表） */
+  _throwif("table index out of range",
+           tableIndex != 0 && tableIndex >= o->module->numTables);
   _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
   _throwif(m3Err_wasmMalformed,
            GetStackTypeFromTop(o, 1) != TableRefTypeFor(o, tableIndex));
@@ -2369,7 +2381,9 @@ static M3Result Compile_TableFill(IM3Compilation o, m3opcode_t i_opcode) {
   M3Result result = m3Err_none;
   u32 tableIndex;
   _(ReadLEB_u32(&tableIndex, &o->wasm, o->wasmEnd));
-  _throwif("table index out of range", tableIndex >= o->module->numTables);
+  /* table index 0 恒合法（可指向导入表 tableInfo，numTables 只计本地表） */
+  _throwif("table index out of range",
+           tableIndex != 0 && tableIndex >= o->module->numTables);
   _throwif(m3Err_wasmMalformed, GetStackTopType(o) != c_m3Type_i32);
   _throwif(m3Err_wasmMalformed,
            GetStackTypeFromTop(o, 1) != TableRefTypeFor(o, tableIndex));
@@ -2391,8 +2405,11 @@ static M3Result Compile_TableCopy(IM3Compilation o, m3opcode_t i_opcode) {
   u32 dstIdx, srcIdx;
   _(ReadLEB_u32(&dstIdx, &o->wasm, o->wasmEnd));
   _(ReadLEB_u32(&srcIdx, &o->wasm, o->wasmEnd));
+  /* index 0 恒合法（可指向导入表） */
   _throwif("table index out of range",
-           dstIdx >= o->module->numTables || srcIdx >= o->module->numTables);
+           dstIdx != 0 && dstIdx >= o->module->numTables);
+  _throwif("table index out of range",
+           srcIdx != 0 && srcIdx >= o->module->numTables);
   _throwif(m3Err_wasmMalformed,
            TableRefTypeFor(o, dstIdx) != TableRefTypeFor(o, srcIdx));
   _(SpillTopToSlots(o, 3));

@@ -233,3 +233,24 @@
 ### 教训
 
 给 wasm3 加"规范严格校验"前必须先评估其对扩展指令的实现完整性——wasm3 的兼容性来自惰性编译的容错语义，全量编译校验（无论在 Module 构造、validate 还是 Instance）都会把"部分可运行"的模块变成"完全不可用"，对真实业务是阻断性回归。
+
+## 十四、真实业务 wasm 回归修复：table index 校验误伤导入表模块（2026-12-31 第五轮续）
+
+### 现象与定位
+
+用户提供出问题的业务源（央视频 js 源），其 emscripten glue 内嵌 86KB wasm 模块（56 imports、428 函数，表全部来自导入 `env.table`）。宿主复现：Instance 成功但 3 个函数编译失败 `table index out of range`——正是设备上 `RuntimeError: malformed Wasm binary`（调用期编译失败）的来源，与上一轮"apply of undefined"（Instance 期全量编译失败）同根。
+
+### 根因（两处，均为第五轮引入的 flags/校验语义错误）
+
+1. **tableIndex 校验用错参照系**：wasm3 的 `numTables` 只统计**本地 table section** 的表数（`ParseSection_Table`），导入表不计数且由 `tableInfo` 承载。本轮给 `call_indirect`/`table.*` 加的 `tableIndex >= numTables` 校验，对"Emscripten 标准形态"（只有导入表、numTables=0）的模块让**所有 call_indirect 永远越界**。旧版无此校验所以能跑。修正：`tableIndex != 0 && tableIndex >= numTables`（index 0 恒合法指向 tableInfo）。
+2. **元素段 flags 映射与规范相反**：规范编码 0=active table0 funcidx、2=active table0 **elemexpr**、4=active **显式 tableIdx** funcidx、5=passive elemexpr、6=explicit tableIdx elemexpr、7=declared elemexpr。本轮错写为 `hasTableIdx={2,6}`、`isExprSeg=bit2`、`hasElemKind` 含 flags==2——flags 2/4/5 的段全部解析错位（多读/漏读字节）。修正为按枚举精确映射。顺带修正 `ParseSection_Export` 表导出校验的同一 numTables 问题（原生遗留：导出导入表 index=0 的模块也会误报）。
+
+### 附带发现：手写测试模块的编码错误
+
+审计期生成的测试模块 B/D 元素段按上述错误语义编码（flags=4 配表达式条目、flags=2 配 funcidx 条目），在错误实现下"恰好"通过，掩盖了语义错误。已按规范重编码（B seg0→flags 2；D seg0→flags 4 + funcidx），全部元素段经解析器校验合规。
+
+### 验证
+
+- 央视频真实模块：Instance OK + 39/39 导出全部编译并执行成功
+- sql.js / brotli / badfn / Mb 全样本回归通过
+- `test_all.js` **427/427** Release + ASan 双构建通过

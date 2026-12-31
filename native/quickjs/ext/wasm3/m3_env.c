@@ -495,19 +495,30 @@ M3Result InitElements(IM3Module io_module) {
 
     i32 offset = 0;
     u32 tableIndex = 0;
+    /* 元素段 flags 编码（wasm 2.0 spec）：
+     *   0: active table0 funcidx      4: active explicit-table funcidx
+     *   1: passive elemkind+funcidx   5: passive elemexpr
+     *   2: active table0 elemexpr     6: active explicit-table elemexpr
+     *   3: declared elemkind+funcidx  7: declared elemexpr
+     * 注意 flags==2 是表达式形式且无显式表索引（bit1 在此表示 elemexpr 的
+     * active 主动段而不是 tableIdx 字段），不能按位组合推断。
+     * 2026-12-31 修复：旧映射 hasTableIdx={2,6}/isExprSeg=bit2/hasElemKind
+     * 含 flags==2 与规范相反，flags 2/4/5 的段全部解析错位。 */
+    /* isPassive 沿用 bit0 语义（含 declared，使 declared 跳过 active 专属
+     * 的 offset 表达式与落表分支）；被动段存储由 storePassive 排除 declared */
     bool isPassive = (flags & 1) != 0;
-    bool hasTableIdx = (flags == 2 || flags == 6);
     bool isDeclarative = (flags == 3 || flags == 7);
-    // Reference-types adds expression-based element segments (flags 4..7),
-    // which allow ref.null and ref.func expressions instead of bare funcidx.
-    bool isExprSeg = (flags & 4) != 0;
-    bool hasElemKind = (flags == 1 || flags == 2 || flags == 3);
+    bool isExprSeg = (flags == 2 || flags == 5 || flags == 6 || flags == 7);
+    bool hasTableIdx = (flags == 4 || flags == 6);
+    bool hasElemKind = (flags == 1 || flags == 3);
 
     M3TableInfo *ti = NULL;
     IM3Function **elemsSlot = NULL;
     if (hasTableIdx) {
       _(ReadLEB_u32(&tableIndex, &bytes, end));
-      _throwif("table index out of range", tableIndex >= io_module->numTables);
+      /* table index 0 恒合法：可指向导入表（numTables 只计本地表） */
+      _throwif("table index out of range",
+               tableIndex != 0 && tableIndex >= io_module->numTables);
     }
     if (!isPassive) {
       _(EvaluateExpression(io_module, &offset, c_m3Type_i32, &bytes, end));
