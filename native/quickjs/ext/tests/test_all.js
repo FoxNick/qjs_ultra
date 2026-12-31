@@ -970,25 +970,37 @@ test('WebAssembly: 指令层 SIMD v128 算术与标量混合参数栈对齐', fu
     eq(E.lane0(sum), 11, 'i32x4.extract_lane on computed v128');
 });
 
-test('WebAssembly: table 立即数校验 / table.init 段序号 / validate 全量校验', function () {
-    /* M: i32 写入 funcref 表 —— 编译层类型校验必须拒绝，否则后续
-     * call_ref 会对小整数解引用 */
+test('WebAssembly: table 立即数校验 / table.init 段序号 / 函数体错误延迟到调用', function () {
+    /* M: i32 写入 funcref 表 —— wasm3 惰性编译语义：解析/实例化放行，
+     * 调用时编译层类型校验抛 RuntimeError（强校验拒载会把真实工具链
+     * 模块整体拒绝，2026-12-31 设备回归，已回退） */
     var Mb = 'AGFzbQEAAAABBAFgAAADAgEABAQBcAACBwUBAWYAAAoKAQgAQQBBBSYACw==';
-    eq(WebAssembly.validate(Buffer.from(Mb, 'base64')), false, 'i32 table.set into funcref table rejected');
-    throws(function () { new WebAssembly.Module(Buffer.from(Mb, 'base64')); }, 'malformed table.set module throws');
+    var Mi = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from(Mb, 'base64')));
+    throws(function () { Mi.exports.f(); }, 'i32 table.set into funcref table rejected at call time');
 
     /* N: 声明段(序号0) + 被动段(序号1)混合 —— table.init 的 elemIdx 是
      * 段序号，被动段必须按序号落位；同时验证二进制编码 elemIdx 在前 */
     var N = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBQFgAAF/AwMCAAAEBAFwAAIHBQEBZgABCQkCAwABAAEAAQAKGAIEAEEHCxEAQQBBAEEB/AwBAEEAEQAACw==', 'base64'))).exports;
     eq(N.f(), 7, 'table.init resolves section-ordinal segment');
 
-    /* P: table.copy funcref -> externref —— 类型不匹配必须拒绝 */
-    var Pb = 'AGFzbQEAAAABBAFgAAADAgEABAcCcAACbwACBwUBAWYAAAoMAQoAQQBBAPwOAQAL';
-    eq(WebAssembly.validate(Buffer.from(Pb, 'base64')), false, 'type-mismatched table.copy rejected by validate');
+    /* P: table.copy funcref -> externref —— 类型不匹配在调用时报错 */
+    var Pi = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBAFgAAADAgEABAcCcAACbwACBwUBAWYAAAoMAQoAQQBBAPwOAQAL', 'base64')));
+    throws(function () { Pi.exports.f(); }, 'type-mismatched table.copy rejected at call time');
 
     /* Q: 合法 ref.func 写入 funcref 表后仍可正常 call_indirect */
     var Q = new WebAssembly.Instance(new WebAssembly.Module(Buffer.from('AGFzbQEAAAABBQFgAAF/AwMCAAAEBAFwAAQHBQEBZgABChQCBABBBwsNAEEB0gAmAEEBEQAACw==', 'base64'))).exports;
     eq(Q.f(), 7, 'valid funcref table.set accepted and callable');
+});
+
+test('WebAssembly: 惰性编译兼容 —— 含未实现指令的模块不拒载', function () {
+    /* 模块含 wasm3 未实现的扩展指令（badfn），但导出 run() 完全正常。
+     * 强制全量编译校验会 CompileError 拒载整个模块（业务表现为导出
+     * undefined → "cannot read property 'apply' of undefined"）；
+     * 恢复 wasm3 原生惰性编译：只要不调用坏函数即可正常使用。 */
+    var mod = new WebAssembly.Module(Buffer.from('AGFzbQEAAAABCQJgAAF/YAABfwMDAgAABw8CA3J1bgAABWJhZGZuAAEKDAIEAEEqCwUA/dgECw==', 'base64'));
+    var inst = new WebAssembly.Instance(mod, {});
+    eq(inst.exports.run(), 42, 'good function callable in module with unimplemented-opcode sibling');
+    throws(function () { inst.exports.badfn(); }, 'calling the bad function still throws');
 });
 
 test('path: join 单次转换（副作用 toString 不再溢出）', function () {

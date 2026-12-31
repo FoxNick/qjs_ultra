@@ -203,3 +203,33 @@
 ### 回归
 
 `test_all.js` **426/426** 在 ASan 与 Release 双构建通过；强化警告构建对 qjs_index/qjs_html 无新警告（`qjs_find_cb` 的 `idx` 未用参数为 lexbor 回调签名强制，维持现状）。
+
+## 十三、设备回归修复：wasm 模块拒载导致业务 "apply of undefined"（2026-12-31 第五轮）
+
+### 现象
+
+最新 AAR 在设备上 wasm 业务全部失效：`JS rejected: TypeError: cannot read property 'apply' of undefined`（QuickJSContext.callFunctionBack）。根因链：模块实例化失败 → 导出对象空 → 业务 glue 对导出函数调 `.apply` 崩溃。
+
+### 根因（两处叠加，均为"全量编译"与 wasm3 惰性语义冲突）
+
+1. **`new WebAssembly.Module` 的全量编译校验**（第四轮 §十一 加入的 `qjs_wasm_validate_bodies`）：wasm3 是惰性编译设计——模块里个别函数编译失败（如 wasm3 未实现的扩展指令）只要不被调用就不影响整体；强制全量编译把真实工具链（Emscripten 等）产出的可用模块整体拒载。复现：含未分配 SIMD opcode 的模块（`badfn`，`run()` 正常 + `badfn()` 不可编译），旧语义 `new Module` 成功且 `run()=42`，强校验版直接 CompileError。
+2. **实例化路径的原生全量编译**（`wasm.c` 入仓即有的 `m3_CompileModule(instance->module)`，任一函数失败 → 整个 Instance CompileError）：与 1 同性质，影响面更大（Emscripten 模块几乎必然有个别 wasm3 编译不了的函数）。
+
+### 修复
+
+| 位置 | 改动 |
+|---|---|
+| `wasm.c` new Module | 移除全量编译校验，恢复解析级校验（函数体错误延迟到调用时） |
+| `wasm.c` validate | 同上；`WebAssembly.validate` 回归"能完整解析即可实例化"语义 |
+| `wasm.c` Instance | `m3_CompileModule` 全量编译改为**逐函数容错编译**：失败静默保留元数据，函数首次被调用时由既有惰性路径（`!func->compiled → CompileFunction` 重试）抛出具体错误；start 函数仍由 `m3_RunStart` 强制编译（StartError 语义保留） |
+
+### 验证
+
+- `badfn`（未实现指令 + 正常导出）：Instance OK，`run()=42` 可用，坏函数调用时抛错
+- `Mb`（i32 写 funcref 表）：Instance OK，`f()` 调用时编译层抛 RuntimeError
+- sql.js（613KB 真实 Emscripten 模块，86 imports / 52 导出）：完整 `new Module` + `new Instance` 成功
+- `test_all.js` **427/427**（含新增"惰性编译兼容——含未实现指令的模块不拒载"回归测试）在 Release 与 ASan 双构建通过
+
+### 教训
+
+给 wasm3 加"规范严格校验"前必须先评估其对扩展指令的实现完整性——wasm3 的兼容性来自惰性编译的容错语义，全量编译校验（无论在 Module 构造、validate 还是 Instance）都会把"部分可运行"的模块变成"完全不可用"，对真实业务是阻断性回归。

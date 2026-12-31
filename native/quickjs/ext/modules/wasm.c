@@ -4,6 +4,7 @@
 #include <wasm3.h>
 #include <m3_api_libc.h>
 #include <m3_env.h>
+#include <m3_compile.h>
 
 /* --- Reference value pool (externref / funcref) ---
  *
@@ -37,7 +38,6 @@ static IM3Environment qjs_wasm_env(JSContext *ctx)
 
 static qjs_wasm_ref_pool_t *qjs_wasm_ref_pool_get(JSContext *ctx);
 static int qjs_wasm_funcref_register(JSContext *ctx, IM3Function fn, JSValueConst owner);
-static M3Result qjs_wasm_validate_bodies(IM3Environment env, IM3Module module);
 
 #define JSRT_Debug(...) ((void) 0)
 
@@ -1307,18 +1307,12 @@ static JSValue qjs_wasm_new_module(JSContext *ctx, JSValueConst this_val, int ar
         if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
         return nx_throw_wasm_error(ctx, "CompileError", r);
     }
-    /* 按规范 Module 构造对无效模块抛 CompileError：全量编译所有函数体，
-     * 拦截解析层无法发现的函数体类型错误。 */
-    r = qjs_wasm_validate_bodies(env, m->module);
-    if (r) {
-        m3_FreeModule(m->module);
-        m->module = NULL;
-        js_free(ctx, (void*)m->data);
-        m->data = NULL;
-        JS_FreeValue(ctx, obj);
-        if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
-        return nx_throw_wasm_error(ctx, "CompileError", r);
-    }
+    /* 回归修复（2026-12-31 设备实测）：这里曾加"全量编译所有函数体"的
+     * 严格校验，但 wasm3 是惰性编译语义——模块里个别函数编译失败
+     * （如 wasm3 未实现的扩展指令）只要不被调用就不影响整体运行。
+     * 强制全量编译会把真实工具链（Emscripten 等）产出的可用模块整体
+     * 拒载（CompileError），业务侧表现为导出函数 undefined。
+     * 恢复 wasm3 原生行为：仅解析级校验，函数体错误延迟到调用时。 */
     /* No longer need the JS ArrayBuffer reference — we have our own copy. */
     if (!JS_IsException(ab_holder)) JS_FreeValue(ctx, ab_holder);
     m->js_buffer = JS_UNDEFINED;
@@ -1831,10 +1825,18 @@ static JSValue qjs_wasm_new_instance(JSContext *ctx, JSValueConst this_val, int 
         }
     }
 
-    r = m3_CompileModule(instance->module);
-    if (r) {
-        JS_FreeValue(ctx, opaque);
-        return nx_throw_wasm_error(ctx, "CompileError", r);
+    /* 惰性编译语义（2026-12-31 设备回归修复）：这里曾对模块全量编译
+     * 并在任一函数失败时拒载整个实例。wasm3 是惰性编译设计——个别
+     * 函数编译失败（如未实现的扩展指令/函数体类型错误）只要不被调用
+     * 就不影响整体运行；真实工具链（Emscripten 等）模块几乎必然含
+     * wasm3 无法编译的函数，全量编译把它们整体拒载，业务侧表现为
+     * 导出函数 undefined（"cannot read property 'apply' of undefined"）。
+     * 改为逐函数尝试编译：失败静默保留元数据，该函数首次被调用时由
+     * 下方 exported-func 调用路径（!func->compiled 重试）抛出具体错误。 */
+    for (u32 i = 0; i < instance->module->numFunctions; ++i) {
+        IM3Function vf = &instance->module->functions[i];
+        if (vf->wasm && !vf->compiled && !vf->import.moduleUtf8)
+            CompileFunction(vf); /* M3Result 静默忽略 */
     }
 
     qjs_wasm_sync_globals_to_module(instance);
@@ -2732,25 +2734,11 @@ static JSValue qjs_wasm_init_table_class(JSContext *ctx, JSValueConst this_val, 
     return JS_UNDEFINED;
 }
 
-/* 按规范做全量校验：除解析外还需编译所有函数体，否则函数体内的类型
- * 不匹配（如 i32 写入 funcref 表、call_ref 类型错误）会被漏检。编译只在
- * scratch runtime 的 compilation 上下文中进行：不执行、不解析导入。
- * 成功后重置 f->compiled —— 编译产物属于 scratch，绝不能泄漏给模块；
- * 元数据（槽位布局等）保留，实例创建时用真实 runtime 重新编译。 */
-static M3Result qjs_wasm_validate_bodies(IM3Environment env, IM3Module module)
-{
-    IM3Runtime scratch = m3_NewRuntime(env, 64 * 1024, NULL);
-    if (!scratch) return "validation runtime allocation failed";
-    module->runtime = scratch;
-    M3Result r = m3_CompileModule(module);
-    if (!r) {
-        for (u32 i = 0; i < module->numFunctions; ++i)
-            module->functions[i].compiled = NULL;
-    }
-    module->runtime = NULL;
-    m3_FreeRuntime(scratch);
-    return r;
-}
+/* validate 语义说明（回归修复）：曾在此对模块做"全量编译所有函数体"
+ * 的严格校验，但 wasm3 对扩展指令（部分 SIMD/新提案）支持不完整，
+ * 严格校验会把真实工具链产出的可用模块误判为 false，且与 wasm3
+ * 惰性编译语义冲突。恢复解析级校验：能完整解析即视为可实例化，
+ * 函数体类型错误在首次调用时由编译层抛 RuntimeError。 */
 
 static JSValue qjs_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
 {
@@ -2769,8 +2757,6 @@ static JSValue qjs_wasm_validate(JSContext *ctx, JSValueConst this_val, int argc
     }
     IM3Module module = NULL;
     M3Result r = m3_ParseModule(env, &module, (uint8_t *)view.start, view.length);
-    if (r) return JS_FALSE;
-    r = qjs_wasm_validate_bodies(env, module);
     m3_FreeModule(module);
     return r ? JS_FALSE : JS_TRUE;
 }
