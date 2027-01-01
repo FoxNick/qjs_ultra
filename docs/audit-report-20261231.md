@@ -346,3 +346,15 @@
 ### 结论
 
 上游 JIT Phase 1A/2A 重构（x86-64/arm64 stencil 退役与文件拆分）与 Phase 1B JSON 统一在本项目全量回归下行为与性能均无偏移；A/B 基准确认无引擎层回归。设备端 AAR 已同步（含 arm64 JIT 变更），JNI ABI 契约不变。
+
+## 十八、turbo 引擎上游增量合并之二（2027-01-01 晚：4ace2b6 → f65e605）
+
+上游新增 1 个提交：`f65e605` refactor(phase2b)——退役 Tier-0 过度特化（**-20.5k 行，-105.2 KB .text，ARM64 TLS 每线程 -12 KiB**，#78）。变更全部位于 `vm/` 子树（149 改 + 62 删，根目录引擎文件零变更）。
+
+### 合并与验证
+
+- 基线核验：本地 vendored 与 4ace2b6 逐文件 0 差异，纯上游快进镜像（ext/VERSION.txt/android-docs 本地差异保持不动）；镜像后与上游 `vm/` 逐文件一致。
+- **`test_all.js` 432/432**：Release + ASan 双构建，0 泄漏 0 UB 0 报错。
+- 真实样本（sql.js/brotli/央视频，ASan）：全部 rc=0，0 泄漏 0 UB。
+- **基准**：wasm 双参 1462–1473ms、8 参 1249ms、实例化 <1ms——持平；JIT 热路径 objalloc **128–129ms（上轮 144–155ms，提升约 13%）**，hotloop/json/str 持平——Phase 2B 有正向收益、无回归。
+- **arm64**：交叉构建零错误；wrapper so 复编 10.25MB（较上轮 -93KB，对应上游 .text 缩减），JNI 符号 33/33 一致，AAR 已同步。
