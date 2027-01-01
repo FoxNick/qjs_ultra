@@ -313,3 +313,36 @@
 | sql.js / brotli / 央视频 / 专项导入表元素段 / memory 持有实验 | 全部 rc=0，0 泄漏 0 UB |
 | 强化警告（-Wall -Wextra -Wshadow 等） | 本轮改动文件 0 新告警（wasm.c 既有风格类告警为第六轮已核查基线） |
 | 基准复核（三轮） | 双参 1457–1470ms（基线 1477–1531），8 参 1244ms（基线 1264–1316），实例化 <1ms——无回归 |
+
+## 十七、turbo 引擎上游增量合并（2027-01-01：turbo.5 → main 4ace2b6）
+
+上游 `rowanellis-113/quickjs-turbo` 在 `v0.18.0-turbo.5`（2f11a51，上一合并基线）之后 main 分支新增 5 个提交（尚未打 tag），本次增量同步。**根目录引擎文件（quickjs.c/libregexp 等）零变更**，全部变更位于 `vm/` 子树（132 改 + 46 增 + 15 删 + 9 rename，净 -17k 行）：
+
+| 上游提交 | 内容 |
+|---|---|
+| `94ef236` | feat(cli,api)：`--no-jit` CLI 选项 + `QJS_TURBO_OPT_JIT_*` C API |
+| `cdf86a6` | chore(vm)：Phase 0 死代码/CTest/receipt 清理（mingw64 裸 ASM 源移除等） |
+| `4caab52` | refactor(jit)：Phase 1A x86-64 JIT 文件重定位 + 拆分 + 四后端 `tjit_bc_analysis.inc` |
+| `b3ffe8b` | refactor(runtime)：Phase 1B JSON 四层统一（`internal/fast-json.inc`）+ fastpaths 拆分（`internalfast-*.inc`）+ backports 收拢 |
+| `4ace2b6` | refactor(jit)：Phase 2A 退役高风险裸 ASM stencil 与 caller-PC 启发式（-3.5k 行，-66.9 KB .text） |
+
+### 合并方式与一致性
+
+- 基线核验：本地 vendored `vm/` 与上游 tag `v0.18.0-turbo.5` **逐文件 diff 完全一致**（0 差异），合并为纯上游快进，无冲突面。
+- 同步方式：完整镜像上游 `vm/` 子树（含 CI/docs/tools 等全部文件，与 turbo.5 合并口径一致）；`ext/`、`VERSION.txt`、`quickjs-android-api-docs.html` 本地自有/有意差异保持不动；上游 `.github/` 变更不适用（vendored 无对应）。
+- 镜像后校验：上游 main `vm/` ↔ 本地 `native/quickjs/vm/` 逐文件 diff **完全一致**。
+
+### 验证矩阵
+
+| 项目 | 结果 |
+|------|------|
+| `test_all.js`（Release / ASan+UBSan+LSan） | **432/432 双构建，0 泄漏 0 UB 0 报错** |
+| sql.js / brotli / 央视频真实样本（ASan） | 全部 rc=0，0 泄漏 0 UB |
+| wasm 基准 | 双参 1460–1481ms（基线 1477–1531）、8 参 1240ms（基线 1264–1316）、实例化 <1ms——持平 |
+| JIT/VM 热路径 A/B（hotloop/objalloc/json/str） | turbo.5: 30/152–159/16–17/4ms vs main: 29–30/144–155/15–18/4–6ms——持平（objalloc 略优，噪声内） |
+| arm64-v8a 交叉构建 | 通过（qjs_turbo 复编零错误） |
+| arm64 wrapper JNI so | 复编 10.34MB，导出符号 33/33 与上一版一致，AAR 已更新 |
+
+### 结论
+
+上游 JIT Phase 1A/2A 重构（x86-64/arm64 stencil 退役与文件拆分）与 Phase 1B JSON 统一在本项目全量回归下行为与性能均无偏移；A/B 基准确认无引擎层回归。设备端 AAR 已同步（含 arm64 JIT 变更），JNI ABI 契约不变。
